@@ -850,8 +850,8 @@ pub unsafe fn paint(hdc: HDC, w: c_int, h: c_int, ctx: &RenderContext) -> Vec<(R
     // 4. Top Header Bar
     draw_text(
         hdc,
-        "NVIDIA RTX EDITION",
-        RECT::new(main_l, 16, main_l + 300, 50),
+        "GAME MASTER 6",
+        RECT::new(main_l, 16, main_l + 380, 50),
         ctx.fonts.title,
         COL_WHITE,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -1011,6 +1011,36 @@ fn hover_hint_text(target: Target) -> Option<&'static str> {
         Target::RollbackRunner(_) => Some("ROLLBACK: Restores the previous victory.exe.bak binary for this runner."),
         Target::FetchNvidiaSdks(_) => Some("GET DLSS: Explicitly downloads official signed NVIDIA Streamline & DLSS DLLs from github.com/NVIDIA-RTX/Streamline."),
         _ => None,
+    }
+}
+
+/// Pure, testable layout for the MODS dashboard. The same RECTs feed both
+/// painting and the shared `hits` list used by WM_LBUTTONDOWN.
+#[derive(Clone)]
+pub struct ModsLayout {
+    pub strip: RECT,
+    pub left: RECT,
+    pub right_top: RECT,
+    pub right_bottom: RECT,
+}
+
+pub fn compute_mods_layout(r: RECT, _mod_count: usize) -> ModsLayout {
+    let strip_h = 46;
+    let gap = 12;
+    let strip = RECT::new(r.left + 16, r.top + 62, r.right - 16, r.top + 62 + strip_h);
+    let grid_top = strip.bottom + gap;
+    let grid_bottom = r.bottom - 48;
+    let left_w = ((r.width() - 48) * 55) / 100;
+    let left = RECT::new(r.left + 16, grid_top, r.left + 16 + left_w, grid_bottom);
+    let rx = left.right + gap;
+    let rt_h = 216;
+    let right_top = RECT::new(rx, grid_top, r.right - 16, (grid_top + rt_h).min(grid_bottom));
+    let right_bottom = RECT::new(rx, right_top.bottom + gap, r.right - 16, grid_bottom);
+    ModsLayout {
+        strip,
+        left,
+        right_top,
+        right_bottom,
     }
 }
 
@@ -1562,7 +1592,7 @@ unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
             let auto_r = RECT::new(cr.right - 292, cr.top + 20, cr.right - 14, cr.bottom - 20);
             draw_button(hdc, auto_r, "1-CLICK AUTO-SETUP", ctx.fonts.small_bold, ctx.hover == Target::OneClickAutoSetup, COL_EMERALD, Target::OneClickAutoSetup, hits);
             let br_r = RECT::new(auto_r.left - 134, cr.top + 20, auto_r.left - 8, cr.bottom - 20);
-            draw_button(hdc, br_r, "BROWSE EXE...", ctx.fonts.small_bold, ctx.hover == Target::BrowseExe, COL_AMBER, Target::BrowseExe, hits);
+            draw_button(hdc, br_r, "BROWSE...", ctx.fonts.small_bold, ctx.hover == Target::BrowseExe, COL_AMBER, Target::BrowseExe, hits);
             card_bottom = cr.bottom;
         }
     } else if let Some(doc) = ctx.auto_doctor.filter(|d| d.recommended_fix.is_some()) {
@@ -3501,8 +3531,29 @@ pub(crate) fn matches_portwatch_project(
 #[cfg(test)]
 mod tests {
     use super::matches_portwatch_project;
+    use super::RECT;
     use crate::runners::{DiscoveredRunner, RunnerKind};
     use std::path::PathBuf;
+
+    #[test]
+    fn mods_layout_never_overlaps_or_clips() {
+        for (w, h) in [(1424, 976), (1920, 1080)] {
+            let r = RECT::new(126, 76, w - 16, h - 52);
+            let l = super::compute_mods_layout(r, 3);
+            let rects = [l.strip, l.left, l.right_top, l.right_bottom];
+            for (i, rect) in rects.iter().enumerate() {
+                assert!(rect.left >= r.left && rect.right <= r.right, "x clip {i}");
+                assert!(rect.top >= r.top && rect.bottom <= r.bottom, "y clip {i}");
+            }
+            for i in 0..rects.len() {
+                for j in (i + 1)..rects.len() {
+                    let (a, b) = (&rects[i], &rects[j]);
+                    let overlap = a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+                    assert!(!overlap, "overlap between {i} and {j}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn victory_does_not_match_marvisak_victory() {
