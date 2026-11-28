@@ -2,7 +2,7 @@
 
 <img src="assets/banner.png" alt="Game Master 6 Banner" width="100%" />
 
-# Game Master 6 — v1.8.0
+# Game Master 6 — v1.8.1
 
 **Native Windows launcher and NVIDIA RTX auto-tuner for Xbox Series compatibility runners.**
 
@@ -10,7 +10,7 @@
 [![GPU](https://img.shields.io/badge/GPU-NVIDIA%20RTX-76b900?style=for-the-badge)](https://www.nvidia.com/)
 [![Built with](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Win32%20GDI-ff2e93?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-GPL--3.0-22c55e?style=for-the-badge)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.8.0-f59e0b?style=for-the-badge)](https://github.com/<owner>/game-master-6/releases)
+[![Release](https://img.shields.io/badge/Release-v1.8.1-f59e0b?style=for-the-badge)](https://github.com/<owner>/game-master-6/releases)
 
 </div>
 
@@ -68,7 +68,7 @@ Powered by VIper — `gitlab.com/viper-mods-group/viper`. The dedicated MODS tab
 | Favorite car / gun | R3 + D-Up / D-Right | `-` / `0` |
 | Panic fix | R3 + D-Down | `9` |
 
-`GAME KBM: OFF (Menu Only)` emits the runner's native `VICTORY_MNK=0` alongside mouse/pad isolation, so the controller plays while the keyboard drives the mod menu. VIper updates use the GitLab Releases API (with rollback and a guard against the broken v0.2.7 build).
+`GAME KBM: OFF (Menu Only)` emits the runner's native `VICTORY_MNK=0` alongside mouse/pad isolation, so the controller plays while the keyboard drives the mod menu. The menu combo is selectable in the MODS tab: **View + R3** (default, no gameplay conflict), **LB + L3**, or **Keyboard Only (Tab / F4)**. VIper updates use the GitLab Releases API (with rollback and a guard against the broken v0.2.7 build).
 
 ---
 
@@ -84,6 +84,10 @@ Powered by VIper — `gitlab.com/viper-mods-group/viper`. The dedicated MODS tab
 | 36 FPS (72 FG) | 36 | 27778 | ~72 |
 
 **Memory Stack** (SETTINGS, on by default, toggleable) emits the verified `VICTORY_SLOT_EVICT=1`, `VICTORY_ALLOCATOR_TRIM=1` and `VICTORY_BUDGET_PACK=1` flags when on, and omits all three when off.
+
+**Frame-Generation multiplier** cycles 2x / 3x / 4x on RTX 50 cards and 2x on RTX 20 / 30 / 40 cards. An optional MFG Unlocker switch is available for RTX 20 / 30 cards.
+
+**Verified speed stack** (`v2026.11.28.03`) runs by default: `VICTORY_THIN=0` with `VICTORY_ASYNC_SUBMIT=1` (clean Frame Generation without missing character faces), plus `VICTORY_CARD_BUFFERS_MIN_KB=64`, `VICTORY_EARLY_DEPTH=1`, `VICTORY_WC_NO_BACK=1` / `VICTORY_WC_NO_BACK_MIN_KB=1024`, `VICTORY_SOFT_VIEWS=copies`, `VICTORY_TEXTURE_NO_WAIT=1`, `VICTORY_RELAY=2`, `VICTORY_CARD_STEPS=2`, `VICTORY_INDIRECT_BATCH=2`, `VICTORY_JOIN_PARTS=8`, `VICTORY_WATER_LIGHT=0` and `VICTORY_LEAVE_OUT` (heat haze and decal defragmentation left out). `THIN LISTS` remains available as an opt-in advanced toggle, off by default.
 
 ---
 

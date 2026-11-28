@@ -1190,7 +1190,7 @@ pub fn resolve_victory_launch_env(
 
         // Required so Streamline DLSS Frame Generation stays ON (~20+ base FPS instead of 4 FPS)
         set("VICTORY_ASYNC_SUBMIT", "1".into());
-        set("VICTORY_THIN", "1".into());
+        set("VICTORY_THIN", if s.thin_lists { "1".into() } else { "0".into() });
         set("VICTORY_JOIN_PARTS", "8".into());
         set("VICTORY_RELAY", "2".into());
         set("VICTORY_RELAY_COPY", "1".into());
@@ -1231,6 +1231,7 @@ pub fn resolve_victory_launch_env(
         set("VICTORY_WC_NO_BACK", "1".into());
         set("VICTORY_WC_NO_BACK_MIN_KB", "1024".into());
         set("VICTORY_SOFT_VIEWS", "copies".into());
+        set("VICTORY_WATER_LIGHT", "0".into());
         set("VICTORY_AMBIENT", "0.8".into());
         set("VICTORY_AMBIENT_AIR", "1.5".into());
         set("VICTORY_AMBIENT_SPECULAR", "1".into());
@@ -1332,7 +1333,7 @@ pub fn resolve_victory_launch_env(
         }
         // 5. FPS & DLSS/FG; 1440p; no 4K; no 20us/50000us
         set("VICTORY_ASYNC_SUBMIT", "1".into());
-        set("VICTORY_THIN", "1".into());
+        set("VICTORY_THIN", if s.thin_lists { "1".into() } else { "0".into() });
         set("VICTORY_MENU_FPS", frame_pacer_env(s.frame_pacer).0.to_string());
         set("VICTORY_FRAME_INTERVAL_US", frame_pacer_env(s.frame_pacer).1.to_string());
         set("VICTORY_NATIVE_1440P", if native_1440 { "1".into() } else { "0".into() });
@@ -1431,7 +1432,7 @@ mod tests {
         assert_eq!(get("VICTORY_SOFT_VIEWS"), Some("copies"));
         assert_eq!(get("VICTORY_SHOW_NEW_LATER"), Some("0"));
         assert_eq!(get("VICTORY_TEXTURE_CATCHUP"), Some("1"));
-        assert_eq!(get("VICTORY_THIN"), Some("1"));
+        assert_eq!(get("VICTORY_THIN"), Some("0"));
         assert_eq!(get("VICTORY_MOUSE_CAPTURE"), Some("1"));
         if let Some(vault) = crate::saves::shared_save_vault_dir() {
             assert_eq!(get("VICTORY_DATA_DIR"), Some(vault.to_string_lossy().as_ref()));
@@ -1596,6 +1597,34 @@ mod tests {
         assert_eq!(get("VICTORY_MENU_FPS"), Some("30"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("33333"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn verified_speed_stack_env_is_emitted() {
+        let tmp = std::env::temp_dir().join(format!("gm_speedstack_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exe = tmp.join("victory.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        std::fs::write(tmp.join("sl.interposer.dll"), b"DLL").unwrap();
+        let s = Settings::default();
+        let env = resolve_victory_launch_env(&s, &exe, crate::runners::RunnerKind::Victory, &SystemInfo::default());
+        let get = |k: &str| env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("VICTORY_THIN"), Some("0"));
+        assert_eq!(get("VICTORY_ASYNC_SUBMIT"), Some("1"));
+        assert_eq!(get("VICTORY_CARD_BUFFERS_MIN_KB"), Some("64"));
+        assert_eq!(get("VICTORY_EARLY_DEPTH"), Some("1"));
+        assert_eq!(get("VICTORY_WC_NO_BACK"), Some("1"));
+        assert_eq!(get("VICTORY_WC_NO_BACK_MIN_KB"), Some("1024"));
+        assert_eq!(get("VICTORY_SOFT_VIEWS"), Some("copies"));
+        assert_eq!(get("VICTORY_TEXTURE_NO_WAIT"), Some("1"));
+        assert_eq!(get("VICTORY_RELAY"), Some("2"));
+        assert_eq!(get("VICTORY_CARD_STEPS"), Some("2"));
+        assert_eq!(get("VICTORY_INDIRECT_BATCH"), Some("2"));
+        assert_eq!(get("VICTORY_JOIN_PARTS"), Some("8"));
+        assert_eq!(get("VICTORY_WATER_LIGHT"), Some("0"));
+        assert!(get("VICTORY_LEAVE_OUT").is_some());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

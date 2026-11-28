@@ -19,6 +19,8 @@ const XINPUT_X: u16 = 0x4000;
 const XINPUT_Y: u16 = 0x8000;
 const XINPUT_L3: u16 = 0x0040; // left stick click
 const XINPUT_R3: u16 = 0x0080; // right stick click
+const XINPUT_LB: u16 = 0x0400; // left bumper
+const XINPUT_VIEW: u16 = 0x0020; // View / Back
 const DPAD_UP: u16 = 0x0001;
 const DPAD_DOWN: u16 = 0x0002;
 const DPAD_LEFT: u16 = 0x0004;
@@ -166,12 +168,13 @@ pub fn start(settings: &Settings, victory_pid: u32) {
     STOP.store(false, Ordering::Relaxed);
     VICTORY_PID.store(victory_pid, Ordering::Relaxed);
     let menu_combo = settings.menu_combo;
+    let combo_mode = settings.pad_menu_combo.min(2);
     let drive = settings.drive_boost_combo;
     let quick = settings.quick_preset_combo;
     RUNNING.store(true, Ordering::Relaxed);
     std::thread::Builder::new()
         .name("gm-pad-bridge".into())
-        .spawn(move || run(menu_combo, drive, quick))
+        .spawn(move || run(menu_combo, combo_mode, drive, quick))
         .ok();
 }
 
@@ -185,9 +188,14 @@ pub fn is_running() -> bool {
     RUNNING.load(Ordering::Relaxed)
 }
 
-/// True only on the edge where both stick clicks are held together.
-fn menu_chord_pressed(buttons: u16, pressed: u16) -> bool {
-    buttons & XINPUT_L3 != 0 && buttons & XINPUT_R3 != 0 && pressed & (XINPUT_L3 | XINPUT_R3) != 0
+/// Menu combo 0 = View + R3, 1 = LB + L3, 2 = keyboard only (no pad chord).
+fn menu_chord_pressed(buttons: u16, pressed: u16, mode: u8) -> bool {
+    let (a, b) = match mode {
+        0 => (XINPUT_VIEW, XINPUT_R3),
+        1 => (XINPUT_LB, XINPUT_L3),
+        _ => return false,
+    };
+    buttons & a != 0 && buttons & b != 0 && pressed & (a | b) != 0
 }
 
 #[cfg(test)]
@@ -197,9 +205,14 @@ mod tests {
     #[test]
     fn zero_conflict_chords() {
         // Menu = both stick clicks; no face button or bumper is part of it.
-        assert!(menu_chord_pressed(XINPUT_L3 | XINPUT_R3, XINPUT_L3));
-        assert!(!menu_chord_pressed(XINPUT_L3, XINPUT_L3));
-        assert!(!menu_chord_pressed(XINPUT_L3 | XINPUT_A, XINPUT_L3));
+        // Mode 0: View + R3 (no stick-click conflict during gameplay).
+        assert!(menu_chord_pressed(XINPUT_VIEW | XINPUT_R3, XINPUT_VIEW, 0));
+        assert!(!menu_chord_pressed(XINPUT_VIEW | XINPUT_L3, XINPUT_VIEW, 0));
+        // Mode 1: LB + L3.
+        assert!(menu_chord_pressed(XINPUT_LB | XINPUT_L3, XINPUT_L3, 1));
+        assert!(!menu_chord_pressed(XINPUT_VIEW | XINPUT_R3, XINPUT_VIEW, 1));
+        // Mode 2: keyboard only.
+        assert!(!menu_chord_pressed(XINPUT_VIEW | XINPUT_R3, XINPUT_VIEW, 2));
         // Nitro is L3+B, flip/hud/presets are R3-based — no overlap with menu or driving.
         assert_eq!((XINPUT_L3 | XINPUT_B) & XINPUT_R3, 0);
         assert_eq!((XINPUT_R3 | XINPUT_X) & XINPUT_L3, 0);
@@ -208,7 +221,7 @@ mod tests {
     }
 }
 
-fn run(menu_combo: bool, drive: bool, quick: bool) {
+fn run(menu_combo: bool, combo_mode: u8, drive: bool, quick: bool) {
     let mut menu_open = false;
     let mut prev = 0u16;
     while !STOP.load(Ordering::Relaxed) {
@@ -240,7 +253,7 @@ fn run(menu_combo: bool, drive: bool, quick: bool) {
         let r3 = b & XINPUT_R3 != 0;
 
         // L3 + R3 (both stick clicks) — unused by the game's driving/combat layout.
-        if menu_combo && menu_chord_pressed(b, pressed) {
+        if menu_combo && menu_chord_pressed(b, pressed, combo_mode) {
             menu_open = !menu_open;
             tap(SC_TAB);
             continue;

@@ -388,7 +388,7 @@ unsafe fn show_msg(hwnd: HWND, body: &str, title: &str, flags: UINT) -> c_int {
     MessageBoxW(hwnd, b.as_ptr(), t.as_ptr(), flags)
 }
 
-/// v1.8.0 fresh-PC guard used by both LAUNCH and PREPARE CACHE.
+/// v1.8.1 fresh-PC guard used by both LAUNCH and PREPARE CACHE.
 /// Auto-selects an installed runner when the active binary is missing; otherwise redirects
 /// to the RUNNERS tab with a clear status prompt (never spawns a missing exe).
 unsafe fn ensure_runner_or_redirect(st: &mut AppState, hwnd: HWND) -> bool {
@@ -517,7 +517,7 @@ unsafe fn handle_prepare(hwnd: HWND) {
 
     match launcher::prepare(&st.settings, st.sys.recommended_jobs()) {
         Ok(sess) => {
-            // v1.8.0: a successful cache preparation invalidates any stale crash card.
+            // v1.8.1: a successful cache preparation invalidates any stale crash card.
             st.last_crash = None;
             st.settings.last_prepared_runner_sig = st.settings.runner_signature();
             let _ = st.settings.save();
@@ -1582,7 +1582,7 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
         }
         Target::CycleFrameGen => {
             let max_x = match st.sys.gpu_arch {
-                crate::diagnostics::GpuArch::NvidiaBlackwell => 6,
+                crate::diagnostics::GpuArch::NvidiaBlackwell => 4,
                 crate::diagnostics::GpuArch::NvidiaAdaAmpere => 2,
                 _ => 2,
             };
@@ -2237,6 +2237,16 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             st.save_settings(if st.settings.pad_bridge { "Pad bridge enabled" } else { "Pad bridge disabled" });
             redraw(hwnd);
         }
+        Target::CyclePadMenuCombo => {
+            st.settings.pad_menu_combo = (st.settings.pad_menu_combo + 1) % 3;
+            let label = match st.settings.pad_menu_combo {
+                0 => "View + R3",
+                1 => "LB + L3",
+                _ => "Keyboard Only (Tab / F4)",
+            };
+            st.save_settings(&format!("Menu combo: {label}"));
+            redraw(hwnd);
+        }
         Target::MenuComboToggle => {
             st.settings.menu_combo = !st.settings.menu_combo;
             st.save_settings(&format!("Menu combo (L3+R3): {}", if st.settings.menu_combo { "on" } else { "off" }));
@@ -2453,7 +2463,7 @@ unsafe fn on_timer(hwnd: HWND) {
                 st.gpu_rx = None;
                 if st.is_first_run || st.settings.active_preset.eq_ignore_ascii_case("auto") {
                     st.is_first_run = false;
-                    // v1.8.0: startup AUTO must resolve the hardware tier, not downgrade to BALANCED.
+                    // v1.8.1: startup AUTO must resolve the hardware tier, not downgrade to BALANCED.
                     let _ = crate::presets::apply_adaptive_preset(
                         &mut st.settings,
                         crate::presets::PresetKind::Auto,
@@ -3269,7 +3279,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
 
 pub fn run() {
     std::panic::set_hook(Box::new(|info| {
-        let text = format!("GameMaster6 v1.8.0 error:\n\n{info}");
+        let text = format!("GameMaster6 v1.8.1 error:\n\n{info}");
         let dir = Settings::app_dir().join("logs");
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("crash.txt"), &text);
@@ -3302,7 +3312,7 @@ pub fn run() {
         }
 
         let class = wide("GameMasterViceV2Class");
-        let title = wide("GameMaster6 v1.8.0");
+        let title = wide("GameMaster6 v1.8.1");
         let hinst = GetModuleHandleW(std::ptr::null());
         let wc = WNDCLASSEXW {
             cb_size: std::mem::size_of::<WNDCLASSEXW>() as UINT,

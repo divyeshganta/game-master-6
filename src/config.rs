@@ -33,7 +33,8 @@ pub struct Settings {
     pub memory_stack: bool, // emit verified VICTORY_SLOT_EVICT / ALLOCATOR_TRIM / BUDGET_PACK flags
     pub mfg_unlocker: bool, // opt-in DLSS MFG on RTX 20/30 (third-party unlocker)
     pub pad_bridge: bool,        // read-only XInput -> keyboard mod bridge
-    pub menu_combo: bool,        // RB + D-Pad Left opens the mod menu
+    pub menu_combo: bool,        // pad menu combo enabled
+    pub pad_menu_combo: u8,      // 0 = View + R3, 1 = LB + L3, 2 = keyboard only
     pub drive_boost_combo: bool, // LB + RB + A/X/Y driving shortcuts
     pub quick_preset_combo: bool,// LB + RB + D-Pad quick car/gun/panic
     pub theme: String,
@@ -141,6 +142,7 @@ impl Default for Settings {
             mfg_unlocker: false,
             pad_bridge: false,
             menu_combo: false,
+            pad_menu_combo: 0,
             drive_boost_combo: false,
             quick_preset_combo: false,
             theme: "vice".into(),
@@ -173,7 +175,7 @@ impl Default for Settings {
             ambient_fill: true,
             hoist_clamps: true,
             fast_cores: true,
-            thin_lists: true,
+            thin_lists: false,
             display_mode: "2560x1440".into(),
             borderless: true,
             queue2_landing_mb: "96".into(),
@@ -287,6 +289,7 @@ impl Settings {
                     "mfg_unlocker" => s.mfg_unlocker = parse_bool(v),
                     "pad_bridge" => s.pad_bridge = parse_bool(v),
                     "menu_combo" => s.menu_combo = parse_bool(v),
+                    "pad_menu_combo" => s.pad_menu_combo = v.parse::<u8>().unwrap_or(0).min(2),
                     "drive_boost_combo" => s.drive_boost_combo = parse_bool(v),
                     "quick_preset_combo" => s.quick_preset_combo = parse_bool(v),
                     "theme" => s.theme = v.to_ascii_lowercase(),
@@ -469,6 +472,7 @@ impl Settings {
              frame_pacer={}\n\
              pad_bridge={}\n\
              menu_combo={}\n\
+             pad_menu_combo={}\n\
              drive_boost_combo={}\n\
              quick_preset_combo={}\n\
              memory_stack={}\n\
@@ -564,6 +568,7 @@ impl Settings {
             self.frame_pacer,
             bstr(self.pad_bridge),
             bstr(self.menu_combo),
+            self.pad_menu_combo,
             bstr(self.drive_boost_combo),
             bstr(self.quick_preset_combo),
             bstr(self.memory_stack),
