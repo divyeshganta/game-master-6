@@ -30,6 +30,11 @@ pub struct Settings {
     pub viper_mods: bool, // VIper mod framework bridge on the PLAY tab
     pub game_kbm: bool,   // GAME KBM: OFF => mouse/pad-only game, keyboard reserved for VIper menu
     pub frame_pacer: u32, // 0 = uncapped, 24 / 30 / 36 FPS cap for smooth 2x FG presentation
+    pub memory_stack: bool, // emit verified VICTORY_SLOT_EVICT / ALLOCATOR_TRIM / BUDGET_PACK flags
+    pub pad_bridge: bool,        // read-only XInput -> keyboard mod bridge
+    pub menu_combo: bool,        // RB + D-Pad Left opens the mod menu
+    pub drive_boost_combo: bool, // LB + RB + A/X/Y driving shortcuts
+    pub quick_preset_combo: bool,// LB + RB + D-Pad quick car/gun/panic
     pub theme: String,
     // v6.0 performance & stability tuning
     pub card_buffers_min_mb: String, // "", "1", "4", "8", "16" -> VICTORY_CARD_BUFFERS_MIN_MB
@@ -131,6 +136,11 @@ impl Default for Settings {
             viper_mods: false,
             game_kbm: false,
             frame_pacer: 0,
+            memory_stack: true,
+            pad_bridge: false,
+            menu_combo: false,
+            drive_boost_combo: false,
+            quick_preset_combo: false,
             theme: "vice".into(),
             // v15.2: Hardware-adaptive BALANCED baseline defaults (12 GB sweet spot)
             card_buffers_min_mb: "4".into(),
@@ -271,6 +281,11 @@ impl Settings {
                     "viper_mods" => s.viper_mods = parse_bool(v),
                     "game_kbm" => s.game_kbm = parse_bool(v),
                     "frame_pacer" => s.frame_pacer = v.parse::<u32>().unwrap_or(0),
+                    "memory_stack" => s.memory_stack = parse_bool(v),
+                    "pad_bridge" => s.pad_bridge = parse_bool(v),
+                    "menu_combo" => s.menu_combo = parse_bool(v),
+                    "drive_boost_combo" => s.drive_boost_combo = parse_bool(v),
+                    "quick_preset_combo" => s.quick_preset_combo = parse_bool(v),
                     "theme" => s.theme = v.to_ascii_lowercase(),
                     "card_buffers_min_mb" => s.card_buffers_min_mb = v.to_string(),
                     "card_rehash_runs" => s.card_rehash_runs = parse_bool(v),
@@ -448,7 +463,12 @@ impl Settings {
              frame_interval_us={}\n\
              viper_mods={}\n\
              game_kbm={}\n\
-             frame_pacer={}\n",
+             frame_pacer={}\n\
+             pad_bridge={}\n\
+             menu_combo={}\n\
+             drive_boost_combo={}\n\
+             quick_preset_combo={}\n\
+             memory_stack={}\n",
             self.exe.trim(),
             self.game_dir.trim(),
             self.runner.trim(),
@@ -538,6 +558,11 @@ impl Settings {
             bstr(self.viper_mods),
             bstr(self.game_kbm),
             self.frame_pacer,
+            bstr(self.pad_bridge),
+            bstr(self.menu_combo),
+            bstr(self.drive_boost_combo),
+            bstr(self.quick_preset_combo),
+            bstr(self.memory_stack),
         );
         for (id, val) in &self.runner_env_overrides {
             if !id.trim().is_empty() && !val.trim().is_empty() {

@@ -13,8 +13,9 @@ use std::time::Duration;
 
 use crate::config::Settings;
 
-pub const VIPER_REPO: &str = "viper-community/viper";
-pub const LATEST_RELEASE_API: &str = "https://api.github.com/repos/viper-community/viper/releases/latest";
+pub const VIPER_REPO: &str = "gitlab.com/viper-mods-group/viper";
+pub const VIPER_CREDIT: &str = "Powered by VIper — gitlab.com/viper-mods-group/viper";
+pub const LATEST_RELEASE_API: &str = "https://gitlab.com/api/v4/projects/viper-mods-group%2Fviper/releases";
 pub const DEFAULT_VERSION: &str = "0.2.6";
 
 /// Verified from VIper's `mods/examples/trainer/viper.toml` and README.
@@ -172,13 +173,14 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     version_tuple(candidate) > version_tuple(current)
 }
 
-/// Minimal GitHub `releases/latest` parser (no serde dependency).
+/// Parse GitLab Releases API JSON (and the older GitHub shape) without serde.
+/// GitLab direct links live in `assets.links[].direct_asset_url`; GitHub used
+/// `assets[].browser_download_url`. Either shape is accepted.
 pub fn parse_latest_release_json(text: &str) -> Result<ReleaseInfo, String> {
     let tag = json_string_field(text, "tag_name").ok_or("release has no tag_name")?;
     let version = tag.trim_start_matches('v').to_string();
-    // Prefer a windows zip asset; fall back to the first .zip asset.
-    let mut zip_name = String::new();
-    let mut zip_url = String::new();
+    let mut asset_name = String::new();
+    let mut asset_url = String::new();
     let mut cursor = 0usize;
     while let Some(pos) = text[cursor..].find("\"name\"") {
         let i = cursor + pos;
@@ -186,24 +188,30 @@ pub fn parse_latest_release_json(text: &str) -> Result<ReleaseInfo, String> {
             cursor = i + 6;
             continue;
         };
-        if name.to_ascii_lowercase().ends_with(".zip") {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".exe") || lower.ends_with(".zip") {
             let tail = &text[i..];
-            zip_name = name.clone();
-            zip_url = json_string_field(tail, "browser_download_url").unwrap_or_default();
-            if name.to_ascii_lowercase().contains("windows") {
-                break;
+            let url = json_string_field(tail, "direct_asset_url")
+                .or_else(|| json_string_field(tail, "browser_download_url"))
+                .or_else(|| json_string_field(tail, "url"));
+            if let Some(url) = url {
+                asset_name = name.clone();
+                asset_url = url;
+                if lower.ends_with(".exe") || lower.contains("windows") {
+                    break;
+                }
             }
         }
         cursor = i + 6;
     }
-    if zip_name.is_empty() || zip_url.is_empty() {
-        return Err("release has no downloadable zip asset".into());
+    if asset_name.is_empty() || asset_url.is_empty() {
+        return Err("release has no downloadable asset".into());
     }
     Ok(ReleaseInfo {
         tag,
         version,
-        zip_name,
-        zip_url,
+        zip_name: asset_name,
+        zip_url: asset_url,
     })
 }
 
@@ -352,9 +360,31 @@ pub fn ensure_patched(game_exe: &Path) -> Result<PathBuf, String> {
     repatch(game_exe)
 }
 
-/// Install/update VIper from a downloaded release zip into `runners/viper/`.
+/// GitLab releases publish a bare `viper.exe`; keep one-click rollback identical.
+pub fn install_from_exe(exe_path: &Path, version: &str) -> Result<(), String> {
+    let root = viper_root();
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    if root.join("viper.exe").is_file() {
+        let backup = backup_dir();
+        let _ = std::fs::create_dir_all(&backup);
+        let stamp = format!("viper-{}.exe", installed_version().replace('.', "_"));
+        let _ = std::fs::copy(root.join("viper.exe"), backup.join(stamp));
+    }
+    std::fs::copy(exe_path, root.join("viper.exe")).map_err(|e| e.to_string())?;
+    std::fs::write(version_file(), version).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Install/update VIper from a downloaded release zip or bare exe into `runners/viper/`.
 /// The previous install is copied to `runners/viper/backup/` for one-click rollback.
 pub fn install_from_zip(zip_path: &Path, version: &str) -> Result<(), String> {
+    if zip_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return install_from_exe(zip_path, version);
+    }
     let file = std::fs::File::open(zip_path).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("bad zip: {e}"))?;
     let root = viper_root();
@@ -475,6 +505,16 @@ mod tests {
         assert!(is_newer("0.2.6", "0.2.5"));
         assert!(!is_newer("0.2.5", "0.2.6"));
         assert_eq!(version_tuple("v1.7.0"), (1, 7, 0));
+
+        // GitLab Releases API shape.
+        let gl = r#"{"name":"VIper v0.2.9","tag_name":"v0.2.9","assets":{"count":1,"links":[{"name":"viper.exe","url":"https://gitlab.com/api/v4/projects/1/releases/assets/9","direct_asset_url":"https://gitlab.com/viper-mods-group/viper/-/releases/v0.2.9/downloads/viper.exe"}]}}"#;
+        let gl_info = parse_latest_release_json(gl).unwrap();
+        assert_eq!(gl_info.tag, "v0.2.9");
+        assert_eq!(gl_info.version, "0.2.9");
+        assert_eq!(gl_info.zip_name, "viper.exe");
+        assert_eq!(gl_info.zip_url, "https://gitlab.com/viper-mods-group/viper/-/releases/v0.2.9/downloads/viper.exe");
+        assert_eq!(VIPER_REPO, "gitlab.com/viper-mods-group/viper");
+        assert!(LATEST_RELEASE_API.contains("gitlab.com/api/v4"));
     }
 
     #[test]

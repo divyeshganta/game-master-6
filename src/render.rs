@@ -200,6 +200,11 @@ pub enum Target {
     ViperRepatch,
     ViperToggleMod(usize),
     ViperOpenModsDir,
+    PadBridgeToggle,
+    MenuComboToggle,
+    DriveComboToggle,
+    QuickComboToggle,
+    MemoryStackToggle,
 }
 
 pub const SHADER_PRESETS: [&str; 6] = ["AUTO", "64", "128", "256", "512", "1024"];
@@ -775,7 +780,8 @@ pub unsafe fn paint(hdc: HDC, w: c_int, h: c_int, ctx: &RenderContext) -> Vec<(R
         logo.draw(hdc, RECT::new(28, 22, 96, 90), 255);
     }
 
-    let nav_labels = ["PLAY", "RUNNERS", "SAVES", "DIAG", "SETTINGS"];
+    let nav_labels = ["PLAY", "MODS", "RUNNERS", "SAVES", "DIAG", "SETTINGS"];
+    let nav_icons = [0usize, 5, 1, 2, 3, 6];
     for (i, label) in nav_labels.iter().enumerate() {
         let top = 98 + i as c_int * 58;
         let r = RECT::new(24, top, 100, top + 52);
@@ -799,7 +805,7 @@ pub unsafe fn paint(hdc: HDC, w: c_int, h: c_int, ctx: &RenderContext) -> Vec<(R
         if active {
             rounded_rect(hdc, RECT::new(15, top + 10, 20, top + 42), pal.accent, pal.accent, 3);
         }
-        draw_nav_icon(hdc, i, 62, top + 19, if active { pal.accent } else if hovered { COL_WHITE } else { COL_MUTED });
+        draw_nav_icon(hdc, nav_icons[i], 62, top + 19, if active { pal.accent } else if hovered { COL_WHITE } else { COL_MUTED });
         draw_text(
             hdc,
             label,
@@ -824,7 +830,7 @@ pub unsafe fn paint(hdc: HDC, w: c_int, h: c_int, ctx: &RenderContext) -> Vec<(R
     );
     draw_text(
         hdc,
-        "v1.7.0",
+        "v1.8.0",
         RECT::new(20, h - 40, 104, h - 20),
         ctx.fonts.small_bold,
         COL_DIM,
@@ -862,7 +868,7 @@ pub unsafe fn paint(hdc: HDC, w: c_int, h: c_int, ctx: &RenderContext) -> Vec<(R
     } else {
         "CACHE NOT PREPARED".into()
     };
-    let header_sub = format!("v1.7.0 · {phase_txt}");
+    let header_sub = format!("v1.8.0 · {phase_txt}");
     draw_text(
         hdc,
         &header_sub,
@@ -951,10 +957,10 @@ pub unsafe fn paint(hdc: HDC, w: c_int, h: c_int, ctx: &RenderContext) -> Vec<(R
     // 5. Active View Stage
     match ctx.view {
         0 => draw_home(hdc, content_rect, ctx, &mut hits),
-        1 => draw_runners(hdc, content_rect, ctx, &mut hits),
-        2 => draw_bench_input(hdc, content_rect, ctx, &mut hits),
-        3 => draw_diagnostics(hdc, content_rect, ctx, &mut hits),
-        4 => draw_settings_page(hdc, content_rect, ctx, &mut hits),
+        1 => draw_mods_page(hdc, content_rect, ctx, &mut hits),
+        2 => draw_runners(hdc, content_rect, ctx, &mut hits),
+        3 => draw_bench_input(hdc, content_rect, ctx, &mut hits),
+        4 => draw_diagnostics(hdc, content_rect, ctx, &mut hits),
         _ => draw_settings_page(hdc, content_rect, ctx, &mut hits),
     }
 
@@ -1004,6 +1010,68 @@ fn hover_hint_text(target: Target) -> Option<&'static str> {
         Target::FetchNvidiaSdks(_) => Some("GET DLSS: Explicitly downloads official signed NVIDIA Streamline & DLSS DLLs from github.com/NVIDIA-RTX/Streamline."),
         _ => None,
     }
+}
+
+unsafe fn draw_mods_page(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT, Target)>) {
+    rounded_rect(hdc, r, COL_PANEL, COL_BORDER, 14);
+    draw_text(hdc, "GAME MASTER MOD SUITE", RECT::new(r.left + 18, r.top + 12, r.right - 18, r.top + 38), ctx.fonts.heading, COL_WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text(hdc, crate::viper::VIPER_CREDIT, RECT::new(r.left + 18, r.top + 40, r.right - 18, r.top + 60), ctx.fonts.small, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    let row_y = r.top + 70;
+    let label = if ctx.settings.viper_mods { "MODS: ON" } else { "MODS: OFF" };
+    draw_button(hdc, RECT::new(r.left + 18, row_y, r.left + 150, row_y + 30), label, ctx.fonts.small_bold, ctx.hover == Target::ToggleViper, if ctx.settings.viper_mods { COL_EMERALD } else { COL_MUTED }, Target::ToggleViper, hits);
+    let pads = if ctx.settings.pad_bridge { "PAD BRIDGE: ON" } else { "PAD BRIDGE: OFF" };
+    draw_button(hdc, RECT::new(r.left + 160, row_y, r.left + 310, row_y + 30), pads, ctx.fonts.small_bold, ctx.hover == Target::PadBridgeToggle, if ctx.settings.pad_bridge { COL_EMERALD } else { COL_MUTED }, Target::PadBridgeToggle, hits);
+    let kbm = if ctx.settings.game_kbm { "GAME KBM: ON" } else { "GAME KBM: OFF (Menu Only)" };
+    draw_button(hdc, RECT::new(r.left + 320, row_y, r.left + 520, row_y + 30), kbm, ctx.fonts.small_bold, ctx.hover == Target::ToggleGameKbm, if ctx.settings.game_kbm { COL_MUTED } else { COL_EMERALD }, Target::ToggleGameKbm, hits);
+
+    let toggles = [
+        ("Menu Combo (L3 + R3)", ctx.settings.menu_combo, Target::MenuComboToggle),
+        ("Driving Boost (L3+B / R3+X / R3+B)", ctx.settings.drive_boost_combo, Target::DriveComboToggle),
+        ("Quick Car / Gun / Panic (R3 + D-Pad)", ctx.settings.quick_preset_combo, Target::QuickComboToggle),
+    ];
+    let mut y = row_y + 42;
+    for (name, on, target) in toggles {
+        let lbl = format!("{} [{}]", name, if on { "ON" } else { "OFF" });
+        draw_button(hdc, RECT::new(r.left + 18, y, r.right - 18, y + 28), &lbl, ctx.fonts.small_bold, ctx.hover == target, if on { COL_EMERALD } else { COL_MUTED }, target, hits);
+        y += 34;
+    }
+
+    draw_text(hdc, "INSTALLED MODS", RECT::new(r.left + 18, y + 4, r.right - 18, y + 24), ctx.fonts.small_bold, COL_ORANGE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    y += 28;
+    for (i, item) in ctx.mods.iter().take(8).enumerate() {
+        let lbl = format!("{} [{}]", item.name, if item.enabled { "ENABLED" } else { "DISABLED" });
+        draw_button(hdc, RECT::new(r.left + 18, y, r.right - 18, y + 26), &lbl, ctx.fonts.small, ctx.hover == Target::ViperToggleMod(i), if item.enabled { COL_EMERALD } else { COL_MUTED }, Target::ViperToggleMod(i), hits);
+        y += 30;
+    }
+
+    // Controls & Quick Guide — chords and 60% keys side by side.
+    let guide_y = y + 8;
+    if guide_y + 210 < r.bottom - 50 {
+        draw_text(hdc, "CONTROLS & QUICK GUIDE", RECT::new(r.left + 18, guide_y, r.right - 18, guide_y + 22), ctx.fonts.small_bold, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        let rows = [
+            ("MENU", "L3 + R3", "Tab / F4"),
+            ("MOVE / SELECT", "D-Pad / A / B", "Arrows / Enter / Backspace"),
+            ("NITRO", "L3 + B", "Right Shift"),
+            ("FLIP & REPAIR", "R3 + X", ","),
+            ("SPEEDOMETER", "R3 + B", "."),
+            ("FAVORITE CAR / GUN", "R3 + D-Up / D-Right", "- / 0"),
+            ("PANIC FIX", "R3 + D-Down", "9"),
+        ];
+        let mut gy = guide_y + 26;
+        for (name, chord, key) in rows {
+            let line = format!("{name:<20} {chord:<24} {key}");
+            draw_text(hdc, &line, RECT::new(r.left + 18, gy, r.right - 18, gy + 18), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            gy += 18;
+        }
+        draw_text(hdc, "Tip: edit mods/gm_pro_menu.toml for favorites, units and spawn preferences.", RECT::new(r.left + 18, gy + 4, r.right - 18, gy + 22), ctx.fonts.small, COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    let act_y = r.bottom - 38;
+    draw_button(hdc, RECT::new(r.left + 18, act_y, r.left + 140, act_y + 30), "RE-PATCH", ctx.fonts.small_bold, ctx.hover == Target::ViperRepatch, COL_CYAN, Target::ViperRepatch, hits);
+    draw_button(hdc, RECT::new(r.left + 150, act_y, r.left + 300, act_y + 30), "MODS FOLDER", ctx.fonts.small_bold, ctx.hover == Target::ViperOpenModsDir, COL_CYAN, Target::ViperOpenModsDir, hits);
+    draw_button(hdc, RECT::new(r.left + 310, act_y, r.left + 470, act_y + 30), "CHECK VIPER", ctx.fonts.small_bold, ctx.hover == Target::ViperCheckUpdate, COL_EMERALD, Target::ViperCheckUpdate, hits);
+    draw_button(hdc, RECT::new(r.left + 480, act_y, r.left + 610, act_y + 30), "ROLLBACK", ctx.fonts.small_bold, ctx.hover == Target::ViperRollback, COL_AMBER, Target::ViperRollback, hits);
 }
 
 unsafe fn draw_shortcuts_overlay(hdc: HDC, w: c_int, h: c_int, ctx: &RenderContext, hits: &mut Vec<(RECT, Target)>) {
@@ -1060,7 +1128,7 @@ unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
         ctx.settings.active_runner_kind().badge()
     };
     let gpu_eyebrow = if ctx.sys.gpu_name.is_empty() {
-        format!("DETECTING GPU  ·  {}  ·  v1.7.0", active_tag)
+        format!("DETECTING GPU  ·  {}  ·  v1.8.0", active_tag)
     } else if ctx.sys.vram_gb > 0.5 {
         format!(
             "{}  ·  {:.0} GB VRAM  ·  {}",
@@ -1198,7 +1266,7 @@ unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
         draw_button(hdc, fg_r, &ctx.settings.framegen_label(), ctx.fonts.small_bold, ctx.hover == Target::CycleFrameGen, fg_col, Target::CycleFrameGen, hits);
     } else {
         let imp_r = RECT::new(run_r.left + 16, run_r.top + 86, run_r.right - 16, run_r.bottom - 14);
-        draw_button(hdc, imp_r, "MANAGE IN RUNNERS TAB...", ctx.fonts.small_bold, ctx.hover == Target::Nav(1), COL_ORANGE, Target::Nav(1), hits);
+        draw_button(hdc, imp_r, "MANAGE IN RUNNERS TAB...", ctx.fonts.small_bold, ctx.hover == Target::Nav(2), COL_ORANGE, Target::Nav(2), hits);
     }
 
     // 2. Display (Resolution + Borderless/Windowed)
@@ -1452,7 +1520,7 @@ unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
             draw_text(hdc, &title, RECT::new(cr.left + 16, cr.top + 10, cr.right - 340, cr.top + 30), ctx.fonts.small_bold, COL_CORAL, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             draw_text(hdc, diag, RECT::new(cr.left + 16, cr.top + 34, cr.right - 340, cr.bottom - 10), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_WORDBREAK);
 
-            // Compact × dismiss control (v1.7.0).
+            // Compact × dismiss control (v1.8.0).
             let dis_r = RECT::new(cr.right - 46, cr.top + 12, cr.right - 12, cr.top + 42);
             let zip_r = RECT::new(dis_r.left - 108, cr.top + 16, dis_r.left - 6, cr.top + 52);
             let log_r = RECT::new(zip_r.left - 96, cr.top + 16, zip_r.left - 6, cr.top + 52);
@@ -1681,7 +1749,7 @@ unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         ry += 20;
-        // v1.7.0: one-line bottleneck verdict from the newest session log.
+        // v1.8.0: one-line bottleneck verdict from the newest session log.
         let verdict = crate::telemetry::session_bottleneck_verdict();
         let verdict_col = if verdict.starts_with("Healthy") { COL_EMERALD } else { COL_AMBER };
         draw_text(
@@ -2565,7 +2633,8 @@ unsafe fn draw_tuning(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RE
         36 => "36 FPS · 72 FG",
         _ => "OFF (Uncapped)",
     };
-    let s4_items: [(&str, &str, bool, bool, &str, Target); 5] = [
+    let s4_items: [(&str, &str, bool, bool, &str, Target); 6] = [
+        ("MEMORY STACK", "Slot evict / allocator trim / budget pack", ctx.settings.memory_stack, false, if ctx.settings.memory_stack { "ON" } else { "OFF" }, Target::MemoryStackToggle),
         ("FRAME PACER", "FPS cap for smooth 2x Frame Gen", ctx.settings.frame_pacer != 0, false, pacer_lbl, Target::CycleFramePacer),
         ("DISPLAY CAP", "4K / 1080P / 900P / 720P output", true, false, disp_lbl, Target::CycleDisplayMode),
         ("AMBIENT SHADE", "GI shade fill + crease AO", ctx.settings.ambient_fill, false, if ctx.settings.ambient_fill { "ON" } else { "OFF" }, Target::ToggleAmbientFill),
@@ -2587,7 +2656,7 @@ unsafe fn draw_tuning(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RE
         let c2_gap = 12;
         let c2_w = (inner_w - c2_gap) / 2;
         let last_h = 68;
-        // v1.7.0: NVIDIA-only path — the host upscaler DLL folder row has been removed.
+        // v1.8.0: NVIDIA-only path — the host upscaler DLL folder row has been removed.
         let sl_card = RECT::new(left_x, y, left_x + inner_w, y + last_h);
         rounded_rect(hdc, sl_card, COL_PANEL_ALT, COL_BORDER, 11);
         draw_text(hdc, "SHADER LOOP LIMIT (VICTORY_SHADER_LOOP_LIMIT)", RECT::new(sl_card.left + 12, sl_card.top + 6, sl_card.right - 12, sl_card.top + 24), ctx.fonts.small_bold, COL_PINK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);

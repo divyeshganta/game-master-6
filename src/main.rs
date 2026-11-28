@@ -8,6 +8,7 @@ mod guardian;
 mod hud;
 mod launcher;
 mod monitor;
+mod pad_bridge;
 mod portwatch;
 mod preflight;
 mod presets;

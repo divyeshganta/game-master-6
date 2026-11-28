@@ -12,7 +12,7 @@ use std::thread;
 
 pub const VICTORY_NVIDIA_REPO: &str = "trustno1-coder/VIctory-NVIDIA";
 /// Known upstream baseline commit tracked by this build (Phase 1).
-pub const VICTORY_NVIDIA_BASELINE_COMMIT: &str = "f3534e6b09";
+pub const VICTORY_NVIDIA_BASELINE_COMMIT: &str = "f4608f0c5d";
 
 #[derive(Clone, Debug, Default)]
 pub struct UpdateStatus {
@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn offline_check_is_nonblocking_and_immediate() {
-        let rx = check_updates_nonblocking("1.6.0".into(), "f3534e6b09".into(), true);
+        let rx = check_updates_nonblocking("1.6.0".into(), "f4608f0c5d".into(), true);
         let st = rx.recv().unwrap();
         assert!(st.checked_offline);
         assert!(!st.update_available_pill());
@@ -155,7 +155,7 @@ mod tests {
     #[test]
     fn victory_nvidia_repo_is_primary() {
         assert_eq!(VICTORY_NVIDIA_REPO, "trustno1-coder/VIctory-NVIDIA");
-        assert_eq!(VICTORY_NVIDIA_BASELINE_COMMIT, "f3534e6b09");
+        assert_eq!(VICTORY_NVIDIA_BASELINE_COMMIT, "f4608f0c5d");
     }
 
     #[test]

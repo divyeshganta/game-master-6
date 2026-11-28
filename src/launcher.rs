@@ -337,7 +337,7 @@ pub fn guard_runner_available(s: &mut Settings) -> Result<(), &'static str> {
 /// v1.7.0: with VIper mods on and GAME KBM off, keep the keyboard/mouse out of the
 /// title (pad plays the game; KBM drives the mod menu). Verified runner env levers:
 /// `VICTORY_MOUSE_CAPTURE=0` removes mouse from the game; `VICTORY_ONE_PAD=0` stops
-/// WASD being merged into pad 0 while a real controller is connected.
+/// WASD being merged into pad 0; `VICTORY_MNK=0` is the new native KBM-off switch.
 pub fn viper_kbm_isolated(s: &Settings) -> bool {
     s.viper_mods && !s.game_kbm
 }
@@ -1262,9 +1262,18 @@ pub fn resolve_victory_launch_env(
         set("VICTORY_FULLSCREEN", if s.borderless { "1" } else { "0" }.into());
         set("VICTORY_BORDERLESS", if s.borderless { "1" } else { "0" }.into());
         let isolated = viper_kbm_isolated(s);
+        // Verified v2026.11.28.03 memory-stack flags; omitted entirely when OFF.
+        if s.memory_stack {
+            set("VICTORY_SLOT_EVICT", "1".into());
+            set("VICTORY_ALLOCATOR_TRIM", "1".into());
+            set("VICTORY_BUDGET_PACK", "1".into());
+        }
         set("VICTORY_MOUSE_CAPTURE", if s.mouse_capture && !isolated { "1".into() } else { "0".into() });
         if isolated {
             set("VICTORY_ONE_PAD", "0".into());
+            // New upstream native switch: VICTORY_MNK=1 enables keyboard/mouse;
+            // 0 forces it off so the pad plays and KBM is reserved for the menu.
+            set("VICTORY_MNK", "0".into());
         }
         set("VICTORY_LOG", s.effective_victory_log().to_string());
 
@@ -1302,9 +1311,18 @@ pub fn resolve_victory_launch_env(
         set("VICTORY_BORDERLESS", if s.borderless { "1".into() } else { "0".into() });
         // 2. Cursor capture; native keyboard/mouse; no PowerShell in-game
         let isolated = viper_kbm_isolated(s);
+        // Verified v2026.11.28.03 memory-stack flags; omitted entirely when OFF.
+        if s.memory_stack {
+            set("VICTORY_SLOT_EVICT", "1".into());
+            set("VICTORY_ALLOCATOR_TRIM", "1".into());
+            set("VICTORY_BUDGET_PACK", "1".into());
+        }
         set("VICTORY_MOUSE_CAPTURE", if s.mouse_capture && !isolated { "1".into() } else { "0".into() });
         if isolated {
             set("VICTORY_ONE_PAD", "0".into());
+            // New upstream native switch: VICTORY_MNK=1 enables keyboard/mouse;
+            // 0 forces it off so the pad plays and KBM is reserved for the menu.
+            set("VICTORY_MNK", "0".into());
         }
         // 5. FPS & DLSS/FG; 1440p; no 4K; no 20us/50000us
         set("VICTORY_ASYNC_SUBMIT", "1".into());
@@ -1576,6 +1594,29 @@ mod tests {
     }
 
     #[test]
+    fn memory_stack_flags_are_toggleable() {
+        let tmp = std::env::temp_dir().join(format!("gm_memstack_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exe = tmp.join("victory.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        std::fs::write(tmp.join("sl.interposer.dll"), b"DLL").unwrap();
+        let mut s = Settings::default();
+        s.memory_stack = true;
+        let env = resolve_victory_launch_env(&s, &exe, crate::runners::RunnerKind::Victory, &SystemInfo::default());
+        let get = |k: &str| env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("VICTORY_SLOT_EVICT"), Some("1"));
+        assert_eq!(get("VICTORY_ALLOCATOR_TRIM"), Some("1"));
+        assert_eq!(get("VICTORY_BUDGET_PACK"), Some("1"));
+        s.memory_stack = false;
+        let env2 = resolve_victory_launch_env(&s, &exe, crate::runners::RunnerKind::Victory, &SystemInfo::default());
+        assert!(!env2.iter().any(|(k, _)| k == "VICTORY_SLOT_EVICT"));
+        assert!(!env2.iter().any(|(k, _)| k == "VICTORY_ALLOCATOR_TRIM"));
+        assert!(!env2.iter().any(|(k, _)| k == "VICTORY_BUDGET_PACK"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn viper_kbm_isolation_is_pad_safe() {
         let tmp = std::env::temp_dir().join(format!("gm_kbm_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1594,11 +1635,13 @@ mod tests {
         let get = |k: &str| env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
         assert_eq!(get("VICTORY_MOUSE_CAPTURE"), Some("0"));
         assert_eq!(get("VICTORY_ONE_PAD"), Some("0"));
+        assert_eq!(get("VICTORY_MNK"), Some("0"));
         s.game_kbm = true;
         assert!(!viper_kbm_isolated(&s));
         let env2 = resolve_victory_launch_env(&s, &exe, crate::runners::RunnerKind::Victory, &sys);
         assert_eq!(env2.iter().find(|(k, _)| k == "VICTORY_MOUSE_CAPTURE").map(|(_, v)| v.as_str()), Some("1"));
         assert!(!env2.iter().any(|(k, _)| k == "VICTORY_ONE_PAD"));
+        assert!(!env2.iter().any(|(k, _)| k == "VICTORY_MNK"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

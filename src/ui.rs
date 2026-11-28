@@ -375,7 +375,7 @@ unsafe fn show_msg(hwnd: HWND, body: &str, title: &str, flags: UINT) -> c_int {
     MessageBoxW(hwnd, b.as_ptr(), t.as_ptr(), flags)
 }
 
-/// v1.7.0 fresh-PC guard used by both LAUNCH and PREPARE CACHE.
+/// v1.8.0 fresh-PC guard used by both LAUNCH and PREPARE CACHE.
 /// Auto-selects an installed runner when the active binary is missing; otherwise redirects
 /// to the RUNNERS tab with a clear status prompt (never spawns a missing exe).
 unsafe fn ensure_runner_or_redirect(st: &mut AppState, hwnd: HWND) -> bool {
@@ -388,7 +388,7 @@ unsafe fn ensure_runner_or_redirect(st: &mut AppState, hwnd: HWND) -> bool {
             true
         }
         Err(msg) => {
-            st.view = 1; // RUNNERS
+            st.view = 2; // RUNNERS
             st.status_text = launcher::missing_runner_hint().to_string();
             st.status_kind = StatusKind::Warning;
             st.set_toast(msg);
@@ -504,7 +504,7 @@ unsafe fn handle_prepare(hwnd: HWND) {
 
     match launcher::prepare(&st.settings, st.sys.recommended_jobs()) {
         Ok(sess) => {
-            // v1.7.0: a successful cache preparation invalidates any stale crash card.
+            // v1.8.0: a successful cache preparation invalidates any stale crash card.
             st.last_crash = None;
             st.settings.last_prepared_runner_sig = st.settings.runner_signature();
             let _ = st.settings.save();
@@ -735,7 +735,7 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             }
         }
         Target::ViewLogsQuick => {
-            st.view = 3;
+            st.view = 4;
             st.diag_sub = 1;
             st.recent_logs = list_recent_logs(12);
             if st.session.is_none() {
@@ -744,12 +744,12 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             redraw(hwnd);
         }
         Target::TuneQuick => {
-            st.view = 4;
+            st.view = 5;
             st.settings_sub = 1;
             redraw(hwnd);
         }
         Target::RunnersQuick => {
-            st.view = 1;
+            st.view = 2;
             if !st.settings.offline_mode
                 && (st.portwatch.synced_at == "Offline registry"
                     || st.portwatch.synced_at == "Offline cache"
@@ -1862,6 +1862,11 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             st.save_settings(&label);
             redraw(hwnd);
         }
+        Target::MemoryStackToggle => {
+            st.settings.memory_stack = !st.settings.memory_stack;
+            st.save_settings(&format!("Memory stack: {}", if st.settings.memory_stack { "on" } else { "off" }));
+            redraw(hwnd);
+        }
         Target::ToggleBvhBuilder => {
             st.settings.bvh_builder = !st.settings.bvh_builder;
             st.save_settings(if st.settings.bvh_builder {
@@ -2209,6 +2214,26 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             });
             redraw(hwnd);
         }
+        Target::PadBridgeToggle => {
+            st.settings.pad_bridge = !st.settings.pad_bridge;
+            st.save_settings(if st.settings.pad_bridge { "Pad bridge enabled" } else { "Pad bridge disabled" });
+            redraw(hwnd);
+        }
+        Target::MenuComboToggle => {
+            st.settings.menu_combo = !st.settings.menu_combo;
+            st.save_settings(&format!("Menu combo (L3+R3): {}", if st.settings.menu_combo { "on" } else { "off" }));
+            redraw(hwnd);
+        }
+        Target::DriveComboToggle => {
+            st.settings.drive_boost_combo = !st.settings.drive_boost_combo;
+            st.save_settings(&format!("Driving shortcuts: {}", if st.settings.drive_boost_combo { "on" } else { "off" }));
+            redraw(hwnd);
+        }
+        Target::QuickComboToggle => {
+            st.settings.quick_preset_combo = !st.settings.quick_preset_combo;
+            st.save_settings(&format!("Quick presets: {}", if st.settings.quick_preset_combo { "on" } else { "off" }));
+            redraw(hwnd);
+        }
         Target::ViperPanelOpen => {
             st.viper_panel = true;
             let cur = crate::viper::installed_version();
@@ -2408,7 +2433,7 @@ unsafe fn on_timer(hwnd: HWND) {
                 st.gpu_rx = None;
                 if st.is_first_run || st.settings.active_preset.eq_ignore_ascii_case("auto") {
                     st.is_first_run = false;
-                    // v1.7.0: startup AUTO must resolve the hardware tier, not downgrade to BALANCED.
+                    // v1.8.0: startup AUTO must resolve the hardware tier, not downgrade to BALANCED.
                     let _ = crate::presets::apply_adaptive_preset(
                         &mut st.settings,
                         crate::presets::PresetKind::Auto,
@@ -2449,7 +2474,7 @@ unsafe fn on_timer(hwnd: HWND) {
                     vec.remove(0);
                 }
             }
-            if st.view == 3 {
+            if st.view == 4 {
                 changed = true;
             }
         }
@@ -2720,7 +2745,7 @@ unsafe fn on_timer(hwnd: HWND) {
         st.anim_tick = st.anim_tick.wrapping_add(1);
     }
 
-    if st.view == 1 && st.anim_tick % 30 == 0 && st.session.is_none() {
+    if st.view == 2 && st.anim_tick % 30 == 0 && st.session.is_none() {
         st.runners = discover_runners(&st.settings);
         changed = true;
     }
@@ -3048,14 +3073,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
         WM_MOUSEWHEEL => {
             let st = state(hwnd);
             let delta = ((wparam >> 16) as u16) as i16;
-            if st.view == 3 && st.diag_sub == 1 {
+            if st.view == 4 && st.diag_sub == 1 {
                 if delta > 0 {
                     st.log_scroll = st.log_scroll.saturating_add(4);
                 } else {
                     st.log_scroll = st.log_scroll.saturating_sub(4);
                 }
                 redraw(hwnd);
-            } else if st.view == 1 {
+            } else if st.view == 2 {
                 let mut cr = RECT::default();
                 GetClientRect(hwnd, &mut cr);
                 let split_x = 126 + ((cr.right - 142) * 46) / 100;
@@ -3073,7 +3098,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                     st.portwatch_scroll = (st.portwatch_scroll + 2).min(max_sc);
                 }
                 redraw(hwnd);
-            } else if st.view == 4 && st.settings_sub == 1 {
+            } else if st.view == 5 && st.settings_sub == 1 {
                 let mut cr = RECT::default();
                 GetClientRect(hwnd, &mut cr);
                 let max = tuning_max_scroll(cr.bottom);
@@ -3090,7 +3115,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             let _st = state(hwnd);
             let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
             match wparam {
-                0x31..=0x35 => {
+                0x31..=0x36 => {
                     handle_click(hwnd, Target::Nav(wparam - 0x31));
                 }
                 VK_F5 => handle_click(hwnd, Target::Rescan),
@@ -3223,7 +3248,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
 
 pub fn run() {
     std::panic::set_hook(Box::new(|info| {
-        let text = format!("GameMaster6 v1.7.0 error:\n\n{info}");
+        let text = format!("GameMaster6 v1.8.0 error:\n\n{info}");
         let dir = Settings::app_dir().join("logs");
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("crash.txt"), &text);
@@ -3256,7 +3281,7 @@ pub fn run() {
         }
 
         let class = wide("GameMasterViceV2Class");
-        let title = wide("GameMaster6 v1.7.0");
+        let title = wide("GameMaster6 v1.8.0");
         let hinst = GetModuleHandleW(std::ptr::null());
         let wc = WNDCLASSEXW {
             cb_size: std::mem::size_of::<WNDCLASSEXW>() as UINT,
