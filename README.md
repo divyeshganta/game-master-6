@@ -2,7 +2,7 @@
 
 <img src="assets/banner.png" alt="Game Master 6 Banner" width="100%" />
 
-# Game Master 6 — v1.8.1
+# Game Master 6 — v1.9.0
 
 **Native Windows launcher and NVIDIA RTX auto-tuner for Xbox Series compatibility runners.**
 
@@ -10,7 +10,7 @@
 [![GPU](https://img.shields.io/badge/GPU-NVIDIA%20RTX-76b900?style=for-the-badge)](https://www.nvidia.com/)
 [![Built with](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Win32%20GDI-ff2e93?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-GPL--3.0-22c55e?style=for-the-badge)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.8.1-f59e0b?style=for-the-badge)](https://github.com/<owner>/game-master-6/releases)
+[![Release](https://img.shields.io/badge/Release-v1.9.0-f59e0b?style=for-the-badge)](https://github.com/<owner>/game-master-6/releases)
 
 </div>
 
@@ -67,7 +67,7 @@ Powered by VIper — `gitlab.com/viper-mods-group/viper`. The dedicated MODS tab
 | Favorite car / gun | R3 + D-Up / D-Right | `-` / `0` |
 | Panic fix | R3 + D-Down | `9` |
 
-`GAME KBM: OFF (Menu Only)` emits the runner's native `VICTORY_MNK=0` alongside mouse/pad isolation, so the controller plays while the keyboard drives the mod menu. The menu combo is selectable in the MODS tab: **View + R3** (default, no gameplay conflict), **LB + L3**, or **Keyboard Only (Tab / F4)**. VIper updates use the GitLab Releases API (with rollback and a guard against the broken v0.2.7 build).
+A read-only HAGS pre-flight check reports hardware-accelerated GPU scheduling status in PLAY and DIAG (enabled = DLSS FG ready). `GAME KBM: OFF (Menu Only)` emits the runner's native `VICTORY_MNK=0` alongside mouse/pad isolation, so the controller plays while the keyboard drives the mod menu. The menu combo is selectable in the MODS tab: **View + R3** (default, no gameplay conflict), **LB + L3**, or **Keyboard Only (Tab / F4)**. VIper updates use the GitLab Releases API (with rollback and a guard against the broken v0.2.7 build).
 
 ---
 

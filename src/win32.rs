@@ -1095,6 +1095,34 @@ pub unsafe fn read_tdr_delay_secs() -> Option<u32> {
     }
 }
 
+/// Read-only HAGS (`HwSchMode`) check. `Some(2)` = enabled, `None` = unreadable.
+pub unsafe fn read_hags_mode() -> Option<u32> {
+    let subkey = wide(r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers");
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey);
+    if rc != 0 || hkey.is_null() {
+        return None;
+    }
+    let val_name = wide("HwSchMode");
+    let mut reg_type: DWORD = 0;
+    let mut data: u32 = 0;
+    let mut cb: DWORD = std::mem::size_of::<u32>() as DWORD;
+    let qrc = RegQueryValueExW(
+        hkey,
+        val_name.as_ptr(),
+        std::ptr::null_mut(),
+        &mut reg_type,
+        &mut data as *mut u32 as *mut u8,
+        &mut cb,
+    );
+    RegCloseKey(hkey);
+    if qrc == 0 && reg_type == REG_DWORD {
+        Some(data)
+    } else {
+        None
+    }
+}
+
 /// Creates a zero-byte NTFS hardlink (instant on same drive), falling back to file copy across drives.
 pub fn hardlink_or_copy(src_file: &Path, dst_file: &Path) -> Result<&'static str, String> {
     if dst_file.exists() {

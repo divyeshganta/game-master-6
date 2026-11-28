@@ -76,6 +76,13 @@ pub fn evaluate(s: &Settings, sys: &SystemInfo, audit: &AssetAudit) -> PreFlight
         checks.push((true, format!("GPU TDR Safe ({}s)", sys.tdr_delay_secs.unwrap_or(15))));
     }
 
+    // 4b. HAGS (read-only advisory; never changes the score).
+    match unsafe { crate::win32::read_hags_mode() } {
+        Some(2) => checks.push((true, "HAGS Enabled (DLSS FG Ready)".into())),
+        Some(_) => checks.push((false, "HAGS Disabled - enable in Windows Graphics Settings".into())),
+        None => checks.push((true, "HAGS: Unknown".into())),
+    }
+
     // 5. Shader cache readiness
     let needs_refresh = s.cache_needs_refresh(audit.shader_cache_ready);
     if !audit.shader_cache_ready {
