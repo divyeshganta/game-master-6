@@ -60,11 +60,10 @@ Powered by VIper — `gitlab.com/viper-mods-group/viper`. The dedicated MODS tab
 
 | Action | Controller | 60% keyboard |
 |---|---|---|
-| Open / close menu | L3 + R3 | Tab / F4 |
+| Open / close menu | View + R3 (default; selectable LB + L3 / Keyboard Only) | Tab / F4 |
 | Navigate / select / back | D-Pad / A / B | Arrows / Enter / Backspace |
 | Nitro | L3 + B | Right Shift |
 | Flip & repair | R3 + X | `,` |
-| Speedometer | R3 + B | `.` |
 | Favorite car / gun | R3 + D-Up / D-Right | `-` / `0` |
 | Panic fix | R3 + D-Down | `9` |
 

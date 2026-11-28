@@ -1064,7 +1064,7 @@ unsafe fn draw_mods_page(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<
     };
     let toggles: [(String, bool, Target); 3] = [
         (format!("Menu Combo ({combo_name})"), ctx.settings.menu_combo, Target::MenuComboToggle),
-        ("Driving Boost (L3+B / R3+X / R3+B)".into(), ctx.settings.drive_boost_combo, Target::DriveComboToggle),
+        ("Driving Boost & Flip (L3+B / R3+X)".into(), ctx.settings.drive_boost_combo, Target::DriveComboToggle),
         ("Quick Car / Gun / Panic (R3 + D-Pad)".into(), ctx.settings.quick_preset_combo, Target::QuickComboToggle),
     ];
     let mut y = row_y + 42;
@@ -1093,7 +1093,6 @@ unsafe fn draw_mods_page(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<
             ("MOVE / SELECT", "D-Pad / A / B", "Arrows / Enter / Backspace"),
             ("NITRO", "L3 + B", "Right Shift"),
             ("FLIP & REPAIR", "R3 + X", ","),
-            ("SPEEDOMETER", "R3 + B", "."),
             ("FAVORITE CAR / GUN", "R3 + D-Up / D-Right", "- / 0"),
             ("PANIC FIX", "R3 + D-Down", "9"),
         ];

@@ -36,7 +36,6 @@ const SC_ENTER: u16 = 0x1C;
 const SC_BACK: u16 = 0x0E;
 const SC_RSHIFT: u16 = 0x36;
 const SC_FLIP: u16 = 0x33; // comma -> ";" binding in the mods
-const SC_HUD: u16 = 0x34;  // period -> "'" binding
 const SC_CAR: u16 = 0x0C;  // minus -> "[" binding
 const SC_GUN: u16 = 0x0B;  // digit 0 -> "]" binding
 const SC_PANIC: u16 = 0x0A; // digit 9 -> "\" binding
@@ -279,10 +278,6 @@ fn run(menu_combo: bool, combo_mode: u8, drive: bool, quick: bool) {
         // R3 + X: flip & repair.
         if drive && r3 && pressed & XINPUT_X != 0 {
             tap(SC_FLIP);
-        }
-        // R3 + B: speedometer HUD.
-        if drive && r3 && pressed & XINPUT_B != 0 {
-            tap(SC_HUD);
         }
         if quick && r3 {
             if pressed & DPAD_UP != 0 { tap(SC_CAR); }
