@@ -1268,6 +1268,9 @@ pub fn resolve_victory_launch_env(
             set("VICTORY_ALLOCATOR_TRIM", "1".into());
             set("VICTORY_BUDGET_PACK", "1".into());
         }
+        if s.mfg_unlocker {
+            set("VICTORY_MFG_UNLOCKER", "1".into());
+        }
         set("VICTORY_MOUSE_CAPTURE", if s.mouse_capture && !isolated { "1".into() } else { "0".into() });
         if isolated {
             set("VICTORY_ONE_PAD", "0".into());
@@ -1316,6 +1319,9 @@ pub fn resolve_victory_launch_env(
             set("VICTORY_SLOT_EVICT", "1".into());
             set("VICTORY_ALLOCATOR_TRIM", "1".into());
             set("VICTORY_BUDGET_PACK", "1".into());
+        }
+        if s.mfg_unlocker {
+            set("VICTORY_MFG_UNLOCKER", "1".into());
         }
         set("VICTORY_MOUSE_CAPTURE", if s.mouse_capture && !isolated { "1".into() } else { "0".into() });
         if isolated {
@@ -1608,6 +1614,11 @@ mod tests {
         assert_eq!(get("VICTORY_SLOT_EVICT"), Some("1"));
         assert_eq!(get("VICTORY_ALLOCATOR_TRIM"), Some("1"));
         assert_eq!(get("VICTORY_BUDGET_PACK"), Some("1"));
+        s.mfg_unlocker = true;
+        let env_mfg = resolve_victory_launch_env(&s, &exe, crate::runners::RunnerKind::Victory, &SystemInfo::default());
+        assert_eq!(env_mfg.iter().find(|(k, _)| k == "VICTORY_MFG_UNLOCKER").map(|(_, v)| v.as_str()), Some("1"));
+        s.mfg_unlocker = false;
+        assert!(!resolve_victory_launch_env(&s, &exe, crate::runners::RunnerKind::Victory, &SystemInfo::default()).iter().any(|(k, _)| k == "VICTORY_MFG_UNLOCKER"));
         s.memory_stack = false;
         let env2 = resolve_victory_launch_env(&s, &exe, crate::runners::RunnerKind::Victory, &SystemInfo::default());
         assert!(!env2.iter().any(|(k, _)| k == "VICTORY_SLOT_EVICT"));

@@ -39,7 +39,7 @@ Game Master 6 is a small, native Rust + Win32 GDI Windows launcher for Xbox Seri
 | 10 GB (9.5-11.0) | Series-X | 2560x1440 | Performance | 2x | 80% | 0 |
 | 12 GB+ (>=11.0) | Series-X | 2560x1440 | Balanced | 2x | 85% | 0 |
 
-RTX 20 / 30 cards use the `VICTORY_MENU_FG_TYPE=auto` fallback; RTX 50 cards support selectable 3x Frame Generation. Settings are synchronized bidirectionally with the runner's BOM-safe settings file, so the PLAY cards, launch subtitle and SETTINGS page always agree.
+RTX 20 / 30 cards use the `VICTORY_MENU_FG_TYPE=auto` fallback; RTX 50 cards support selectable 3x Frame Generation. An optional `MFG UNLOCKER` switch in SETTINGS enables DLSS multi-frame generation on RTX 20 / 30 cards via the runner's verified `VICTORY_MFG_UNLOCKER` flag (off by default; uses a third-party unlocker). Settings are synchronized bidirectionally with the runner's BOM-safe settings file, so the PLAY cards, launch subtitle and SETTINGS page always agree.
 
 ---
 

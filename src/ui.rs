@@ -147,7 +147,7 @@ impl AppState {
         self.runners = discover_runners(&self.settings);
         self.backup_count = saves::count_backups();
         self.save_snapshots = saves::list_save_snapshots();
-        self.mods = saves::list_mods(8);
+        self.mods = game_mods(&self.settings.game_dir);
         self.mod_count = self.mods.len();
         let installed: Vec<String> = self
             .runners
@@ -341,6 +341,19 @@ impl AppState {
 
 unsafe fn state_ptr(hwnd: HWND) -> *mut AppState {
     GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState
+}
+
+/// Mods installed in the game folder (VIper's active `mods\` directory).
+fn game_mods(game_dir: &str) -> Vec<saves::ModItem> {
+    crate::viper::scan_mods(std::path::Path::new(game_dir))
+        .into_iter()
+        .take(12)
+        .map(|m| saves::ModItem {
+            name: m.name,
+            enabled: m.enabled,
+            path: m.path,
+        })
+        .collect()
 }
 
 unsafe fn state(hwnd: HWND) -> &'static mut AppState {
@@ -1782,7 +1795,7 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             if let Some(m) = st.mods.get(idx).cloned() {
                 match saves::toggle_mod(&m.path) {
                     Ok(en) => {
-                        st.mods = saves::list_mods(8);
+                        st.mods = game_mods(&st.settings.game_dir);
                         st.mod_count = st.mods.len();
                         st.set_toast(format!("{} {}", if en { "Enabled" } else { "Disabled" }, m.name));
                     }
@@ -1865,6 +1878,11 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
         Target::MemoryStackToggle => {
             st.settings.memory_stack = !st.settings.memory_stack;
             st.save_settings(&format!("Memory stack: {}", if st.settings.memory_stack { "on" } else { "off" }));
+            redraw(hwnd);
+        }
+        Target::MfgUnlockerToggle => {
+            st.settings.mfg_unlocker = !st.settings.mfg_unlocker;
+            st.save_settings(&format!("MFG unlocker (RTX 20/30): {}", if st.settings.mfg_unlocker { "on" } else { "off" }));
             redraw(hwnd);
         }
         Target::ToggleBvhBuilder => {
@@ -2312,6 +2330,8 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
                     Ok(_) => st.set_toast(format!("Toggled mod: {name}")),
                     Err(e) => st.set_toast(e),
                 }
+                st.mods = game_mods(&st.settings.game_dir);
+                st.mod_count = st.mods.len();
                 redraw(hwnd);
             }
         }
@@ -2806,6 +2826,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
 
             let init_ram = sys.mem_load_pct.min(100);
             let init_commit = commit_pct(&sys);
+            let mods = game_mods(&settings.game_dir);
             let mut st = Box::new(AppState {
                 settings,
                 sys,
@@ -2852,7 +2873,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 hud: HudOverlay::create(),
             crosshair: CrosshairOverlay::create(),
                 playtime_label: { let (ps, pc) = telemetry::total_playtime_summary(); format!("PLAYTIME {} ({} RUNS)", telemetry::format_playtime(ps), pc) },
-                mod_count: saves::count_mods(),
+                mod_count: mods.len(),
                 gpu_rx: {
                     let (gtx, grx) = channel();
                     thread::spawn(move || {
@@ -2864,7 +2885,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 },
                 fps_history: Vec::new(),
                 runner_benches: Vec::new(),
-                mods: saves::list_mods(8),
+                mods,
                                 shader_census: ShaderCensus { translated: 0, total: 0, refused: 0, summary: "Active runner ready. Click RUN CENSUS to scan the local shader archive.".into() },
                 census_rx: None,
                 last_crash: None,

@@ -31,6 +31,7 @@ pub struct Settings {
     pub game_kbm: bool,   // GAME KBM: OFF => mouse/pad-only game, keyboard reserved for VIper menu
     pub frame_pacer: u32, // 0 = uncapped, 24 / 30 / 36 FPS cap for smooth 2x FG presentation
     pub memory_stack: bool, // emit verified VICTORY_SLOT_EVICT / ALLOCATOR_TRIM / BUDGET_PACK flags
+    pub mfg_unlocker: bool, // opt-in DLSS MFG on RTX 20/30 (third-party unlocker)
     pub pad_bridge: bool,        // read-only XInput -> keyboard mod bridge
     pub menu_combo: bool,        // RB + D-Pad Left opens the mod menu
     pub drive_boost_combo: bool, // LB + RB + A/X/Y driving shortcuts
@@ -137,6 +138,7 @@ impl Default for Settings {
             game_kbm: false,
             frame_pacer: 0,
             memory_stack: true,
+            mfg_unlocker: false,
             pad_bridge: false,
             menu_combo: false,
             drive_boost_combo: false,
@@ -282,6 +284,7 @@ impl Settings {
                     "game_kbm" => s.game_kbm = parse_bool(v),
                     "frame_pacer" => s.frame_pacer = v.parse::<u32>().unwrap_or(0),
                     "memory_stack" => s.memory_stack = parse_bool(v),
+                    "mfg_unlocker" => s.mfg_unlocker = parse_bool(v),
                     "pad_bridge" => s.pad_bridge = parse_bool(v),
                     "menu_combo" => s.menu_combo = parse_bool(v),
                     "drive_boost_combo" => s.drive_boost_combo = parse_bool(v),
@@ -468,7 +471,8 @@ impl Settings {
              menu_combo={}\n\
              drive_boost_combo={}\n\
              quick_preset_combo={}\n\
-             memory_stack={}\n",
+             memory_stack={}\n\
+             mfg_unlocker={}\n",
             self.exe.trim(),
             self.game_dir.trim(),
             self.runner.trim(),
@@ -563,6 +567,7 @@ impl Settings {
             bstr(self.drive_boost_combo),
             bstr(self.quick_preset_combo),
             bstr(self.memory_stack),
+            bstr(self.mfg_unlocker),
         );
         for (id, val) in &self.runner_env_overrides {
             if !id.trim().is_empty() && !val.trim().is_empty() {

@@ -205,6 +205,7 @@ pub enum Target {
     DriveComboToggle,
     QuickComboToggle,
     MemoryStackToggle,
+    MfgUnlockerToggle,
 }
 
 pub const SHADER_PRESETS: [&str; 6] = ["AUTO", "64", "128", "256", "512", "1024"];
@@ -2633,7 +2634,8 @@ unsafe fn draw_tuning(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RE
         36 => "36 FPS · 72 FG",
         _ => "OFF (Uncapped)",
     };
-    let s4_items: [(&str, &str, bool, bool, &str, Target); 6] = [
+    let s4_items: [(&str, &str, bool, bool, &str, Target); 7] = [
+        ("MFG UNLOCKER", "RTX 20/30 DLSS multi-frame gen (opt-in)", ctx.settings.mfg_unlocker, false, if ctx.settings.mfg_unlocker { "ON" } else { "OFF" }, Target::MfgUnlockerToggle),
         ("MEMORY STACK", "Slot evict / allocator trim / budget pack", ctx.settings.memory_stack, false, if ctx.settings.memory_stack { "ON" } else { "OFF" }, Target::MemoryStackToggle),
         ("FRAME PACER", "FPS cap for smooth 2x Frame Gen", ctx.settings.frame_pacer != 0, false, pacer_lbl, Target::CycleFramePacer),
         ("DISPLAY CAP", "4K / 1080P / 900P / 720P output", true, false, disp_lbl, Target::CycleDisplayMode),
