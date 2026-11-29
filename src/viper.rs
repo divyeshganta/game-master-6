@@ -236,17 +236,17 @@ pub fn check_latest_async() -> Receiver<Result<ReleaseInfo, String>> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         let result = (|| -> Result<ReleaseInfo, String> {
-            let output = Command::new("curl")
-                .args([
-                    "-sSL",
-                    "--max-time",
-                    "20",
-                    "-H",
-                    "User-Agent: GameMaster6",
-                    LATEST_RELEASE_API,
-                ])
-                .output()
-                .map_err(|e| format!("curl failed: {e}"))?;
+            let mut curl = Command::new("curl");
+            curl.args([
+                "-sSL",
+                "--max-time",
+                "20",
+                "-H",
+                "User-Agent: GameMaster6",
+                LATEST_RELEASE_API,
+            ]);
+            crate::win32::quiet_command(&mut curl);
+            let output = curl.output().map_err(|e| format!("curl failed: {e}"))?;
             let text = String::from_utf8_lossy(&output.stdout);
             parse_latest_release_json(&text)
         })();
@@ -290,10 +290,10 @@ pub fn patch_is_current(game_exe: &Path) -> bool {
 /// Kill a lingering VIper patcher before launching so Windows file locks cannot
 /// abort the patch. Pre-launch only — never called while a game session is active.
 pub fn kill_stray_viper() -> usize {
-    match Command::new("taskkill")
-        .args(["/F", "/T", "/IM", "viper.exe"])
-        .output()
-    {
+    let mut kill = Command::new("taskkill");
+    kill.args(["/F", "/T", "/IM", "viper.exe"]);
+    crate::win32::quiet_command(&mut kill);
+    match kill.output() {
         Ok(o) if o.status.success() => 1,
         _ => 0,
     }
@@ -320,12 +320,15 @@ pub fn repatch(game_exe: &Path) -> Result<PathBuf, String> {
         return Err(msg);
     }
     let game_dir = game_exe.parent().unwrap_or(Path::new("."));
-    let out = Command::new(&exe)
+    let mut patcher = Command::new(&exe);
+    patcher
         .arg("patch")
         .arg(game_exe)
         .current_dir(game_dir)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    crate::win32::quiet_command(&mut patcher);
+    let out = patcher
         .output()
         .map_err(|e| {
             let msg = format!("Cannot start VIper patcher: {e}");
@@ -420,17 +423,17 @@ pub fn download_release(info: &ReleaseInfo) -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join(format!("gm-viper-{}", info.version));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let dest = dir.join(&info.zip_name);
-    let status = Command::new("curl")
-        .args([
-            "-sSL",
-            "--max-time",
-            "180",
-            "-o",
-            &dest.to_string_lossy(),
-            &info.zip_url,
-        ])
-        .status()
-        .map_err(|e| format!("download failed: {e}"))?;
+    let mut curl = Command::new("curl");
+    curl.args([
+        "-sSL",
+        "--max-time",
+        "180",
+        "-o",
+        &dest.to_string_lossy(),
+        &info.zip_url,
+    ]);
+    crate::win32::quiet_command(&mut curl);
+    let status = curl.status().map_err(|e| format!("download failed: {e}"))?;
     if !status.success() {
         return Err("download failed".into());
     }

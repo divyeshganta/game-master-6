@@ -756,6 +756,11 @@ pub fn parse_victory_settings(path: &Path) -> Vec<(String, String)> {
 /// (`console_model`, `display_mode`, `dlss_mode`, `framegen_x`, `texture_room_percent`,
 /// `bvh_builder`, `log_level`, `frame_interval_us`) so the UI always reflects what will launch.
 pub fn sync_from_victory_settings(s: &mut Settings, runner_path: &Path) -> bool {
+    // A custom preset is authoritative: never let a stale F1 mirror revert the
+    // user's saved DLSS mode / frame-generation multiplier on startup.
+    if s.active_preset.eq_ignore_ascii_case("custom") {
+        return false;
+    }
     let Some(parent) = runner_path.parent() else {
         return false;
     };
@@ -928,6 +933,15 @@ pub fn sync_to_victory_settings(s: &Settings, runner_path: &Path) -> Result<(), 
     let tmp = parent.join("victory-settings.txt.tmp");
     fs::write(&tmp, &out).map_err(|e| format!("Cannot write victory-settings.txt: {e}"))?;
     fs::rename(&tmp, &vs_path).map_err(|e| format!("Cannot replace victory-settings.txt: {e}"))?;
+    // Keep the runner's native home copy byte-identical. A stale %LOCALAPPDATA%
+    // copy used to revert custom DLSS/FG choices on the next start.
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        let home = std::path::PathBuf::from(base).join("victory");
+        let _ = fs::create_dir_all(&home);
+        let home_path = home.join("victory-settings.txt");
+        let home_tmp = home.join("victory-settings.txt.tmp");
+        let _ = fs::write(&home_tmp, &out).and_then(|_| fs::rename(&home_tmp, &home_path));
+    }
     Ok(())
 }
 
@@ -975,6 +989,44 @@ pub fn probe_runner_capabilities(exe_path: &Path) -> RunnerCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_quality_3x_survives_startup_sync_and_is_written_to_both_mirrors() {
+        let tmp = std::env::temp_dir().join(format!("gm_custom_sync_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let runner = tmp.join("victory.exe");
+        fs::write(&runner, b"MZ").unwrap();
+        // Stale F1 mirror still says BAL / 2X.
+        let stale = "VICTORY_MENU_DLSS=balanced\nVICTORY_MENU_FRAMEGEN=2\nVICTORY_DLSS_MODE=balanced\nVICTORY_FRAMEGEN_X=2\n";
+        fs::write(tmp.join("victory-settings.txt"), stale).unwrap();
+
+        let mut s = Settings::default();
+        s.active_preset = "custom".into();
+        s.dlss_mode = "quality".into();
+        s.framegen_x = 3;
+
+        // Startup must ignore the stale mirror for a custom preset.
+        assert!(!sync_from_victory_settings(&mut s, &runner), "custom preset must not import stale mirror values");
+        assert_eq!(s.dlss_mode, "quality");
+        assert_eq!(s.framegen_x, 3);
+
+        sync_to_victory_settings(&s, &runner).unwrap();
+        let text = fs::read_to_string(tmp.join("victory-settings.txt")).unwrap();
+        assert!(text.contains("VICTORY_DLSS_MODE=quality"), "runner mirror: {text}");
+        assert!(text.contains("VICTORY_FRAMEGEN_X=3"), "runner mirror: {text}");
+        assert!(!text.contains("VICTORY_DLSS_MODE=balanced"));
+        assert!(!text.contains("VICTORY_FRAMEGEN_X=2"));
+
+        // The native home mirror must be byte-identical when LOCALAPPDATA exists.
+        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+            let home = std::path::PathBuf::from(base).join("victory").join("victory-settings.txt");
+            if home.is_file() {
+                assert_eq!(fs::read_to_string(&home).unwrap(), text, "both mirrors must be identical");
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn help_probe_detects_shaders_warm_translate_and_upscaler_check() {

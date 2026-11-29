@@ -198,6 +198,14 @@ pub fn nvidia_auto_preset(arch: GpuArch, vram_gb: f64) -> NvidiaAuto {
 /// `AUTO (THIS PC)` resolves NVIDIA generation + VRAM tiering; `LOW`/`BALANCED`/`HIGH` layer on top.
 /// All outputs preserve the Zero-Regression Lock invariants.
 pub fn apply_adaptive_preset(s: &mut Settings, preset: PresetKind, sys: &SystemInfo) -> String {
+    apply_adaptive_preset_inner(s, preset, sys, true)
+}
+
+/// Read-only variant used by `detect_active_preset`. Detection probes every
+/// preset on a throwaway Settings clone; writing `victory-settings.txt` from
+/// those probes is what silently reverted custom DLSS/FG to BAL / 2X on every
+/// UI repaint.
+fn apply_adaptive_preset_inner(s: &mut Settings, preset: PresetKind, sys: &SystemInfo, sync_file: bool) -> String {
     let tier = HardwareTier::from_vram_gb(sys.vram_gb);
     let gen = NvidiaGen::detect(sys.gpu_arch);
 
@@ -304,7 +312,7 @@ pub fn apply_adaptive_preset(s: &mut Settings, preset: PresetKind, sys: &SystemI
 
     // If the active runner is a Streamline/DLSS runner, sync exact tuning to victory-settings.txt.
     let runner_path = s.resolved_runner();
-    if crate::runners::is_streamline_runner(&runner_path) && preset != PresetKind::Custom {
+    if sync_file && crate::runners::is_streamline_runner(&runner_path) && preset != PresetKind::Custom {
         let _ = crate::runners::sync_to_victory_settings(s, &runner_path);
         let _ = fg_type_auto; // VICTORY_MENU_FG_TYPE=auto emitted by launcher for RTX 20/30
     }
@@ -373,7 +381,7 @@ pub fn detect_active_preset(s: &Settings, sys: &SystemInfo) -> PresetKind {
     };
     for candidate in order {
         let mut probe = s.clone();
-        let _ = apply_adaptive_preset(&mut probe, candidate, sys);
+        let _ = apply_adaptive_preset_inner(&mut probe, candidate, sys, false);
         if s.console_model == probe.console_model
             && s.display_mode == probe.display_mode
             && s.dlss_mode == probe.dlss_mode

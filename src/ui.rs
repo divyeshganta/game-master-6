@@ -131,6 +131,11 @@ impl AppState {
             Ok(()) => self.set_toast(note),
             Err(e) => self.set_toast(e),
         }
+        // Custom presets are authoritative: push the saved DLSS/FG choices to
+        // both victory-settings.txt mirrors instead of letting a stale F1 file win.
+        if self.settings.active_preset.eq_ignore_ascii_case("custom") {
+            let _ = crate::runners::sync_to_victory_settings(&self.settings, &self.settings.resolved_runner());
+        }
         self.refresh_diagnostics(false);
     }
 
@@ -2960,6 +2965,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             });
             let rp = st.settings.resolved_runner();
             let _ = crate::runners::sync_from_victory_settings(&mut st.settings, &rp);
+            if st.settings.active_preset.eq_ignore_ascii_case("custom") {
+                // Push custom DLSS/FG into both mirrors at startup; detection
+                // probes are now read-only so this value cannot be reverted.
+                let _ = crate::runners::sync_to_victory_settings(&st.settings, &rp);
+            }
             st.cache_hash_mismatch = crate::runners::check_cache_hash_mismatch(
                 &st.settings.resolved_runner(),
                 &cache_dir_for(

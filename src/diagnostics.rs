@@ -203,8 +203,6 @@ impl SystemInfo {
 
 /// Safely terminates a user-selected non-system process by image name (never system processes).
 pub fn kill_process_by_name(name: &str) -> bool {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
     let clean = name.trim();
     if clean.is_empty() {
         return false;
@@ -218,12 +216,10 @@ pub fn kill_process_by_name(name: &str) -> bool {
         return false;
     }
     let img = if lower.ends_with(".exe") { clean.to_string() } else { format!("{clean}.exe") };
-    std::process::Command::new("taskkill")
-        .args(["/F", "/IM", &img])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    let mut kill = std::process::Command::new("taskkill");
+    kill.args(["/F", "/IM", &img]);
+    crate::win32::quiet_command(&mut kill);
+    kill.output().map(|o| o.status.success()).unwrap_or(false)
 }
 
 #[derive(Clone, Debug)]
@@ -428,13 +424,10 @@ fn friendly_proc_name(exe: &str) -> Option<String> {
 
 /// Probes top memory-consuming user processes (excluding system processes and GameMaster6).
 pub fn probe_top_ram_apps() -> Vec<(String, f64)> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    let Ok(out) = std::process::Command::new("tasklist")
-        .args(["/FO", "CSV", "/NH"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
+    let mut list = std::process::Command::new("tasklist");
+    list.args(["/FO", "CSV", "/NH"]);
+    crate::win32::quiet_command(&mut list);
+    let Ok(out) = list.output() else {
         return Vec::new();
     };
     let text = String::from_utf8_lossy(&out.stdout);

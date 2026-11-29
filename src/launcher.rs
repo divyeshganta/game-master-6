@@ -459,6 +459,7 @@ pub fn start(s: &Settings, sys: &SystemInfo) -> Result<ActiveSession, String> {
     let initial_offset = file.metadata().map(|m| m.len()).unwrap_or(0);
 
     let mut cmd = Command::new(&runner_path);
+    crate::win32::quiet_command(&mut cmd);
     let extra_args = split_args(&s.title_args);
 
     // v1.7.0 VIper bridge: when MODS (VIper) is ON, ask VIper to link every
@@ -633,11 +634,7 @@ pub fn help_supports_shaders(help_text: &str) -> bool {
 pub fn supports_shaders_subcommand(runner_path: &Path) -> bool {
     let mut cmd = Command::new(runner_path);
     cmd.arg("--help");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
+    crate::win32::quiet_command(&mut cmd);
     let Ok(out) = cmd.output() else {
         return false;
     };
@@ -747,11 +744,7 @@ pub fn prepare(s: &Settings, jobs: u32) -> Result<ActiveSession, String> {
              exit $LASTEXITCODE"
         );
         c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(0x08000000);
-        }
+        crate::win32::quiet_command(&mut c);
         c
     } else {
         let mut c = Command::new(&runner_path);
@@ -778,6 +771,7 @@ pub fn prepare(s: &Settings, jobs: u32) -> Result<ActiveSession, String> {
         }
         c
     };
+    crate::win32::quiet_command(&mut pcmd);
     pcmd.env("VICTORY_LOG", s.effective_victory_log())
         .env("VICTORY_GAME_DIR", &s.game_dir)
         .env("VICTORY_HOST_WAVE", "32")

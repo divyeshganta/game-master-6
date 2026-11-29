@@ -2,6 +2,20 @@
 
 use std::ffi::{c_int, c_uint, c_void};
 use std::path::Path;
+use std::process::{Command, Stdio};
+
+/// Every background helper (taskkill / tasklist / curl / patcher / runner
+/// probes) must be windowless and must never inherit a console stdin. Without
+/// CREATE_NO_WINDOW, Windows flashes a CMD/Terminal window and helpers can fail
+/// with `0x800700e8` when there is no valid console handle.
+pub fn quiet_command(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.stdin(Stdio::null())
+}
 
 pub type HWND = *mut c_void;
 pub type HINSTANCE = *mut c_void;
@@ -794,7 +808,7 @@ pub unsafe fn browse_file(_hwnd: HWND, title: &str, filter_pairs: &[(&str, &str)
     );
     let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null())
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -817,7 +831,7 @@ pub unsafe fn browse_folder(_hwnd: HWND, title: &str) -> Option<String> {
     );
     let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null())
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -1171,17 +1185,14 @@ pub unsafe fn set_keep_awake(enable: bool) {
 /// Terminates stray background runner processes so they do not hold VRAM or cache locks.
 
 pub fn kill_stray_runners() -> usize {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
     let mut killed = 0usize;
     // Multi-pass to defeat self-respawning runners; kill process trees; zero zombies.
     for _pass in 0..3 {
         for img in ["GameRunner.exe", "victory.exe", "victory-diag.exe"] {
-            if let Ok(out) = std::process::Command::new("taskkill")
-                .args(["/F", "/T", "/IM", img])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-            {
+            let mut kill = Command::new("taskkill");
+            kill.args(["/F", "/T", "/IM", img]);
+            quiet_command(&mut kill);
+            if let Ok(out) = kill.output() {
                 if out.status.success() {
                     killed += 1;
                 }
@@ -1408,7 +1419,7 @@ pub fn create_desktop_shortcut(exe_path: &Path, icon_path: &Path) -> Result<Stri
     );
     let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null())
         .output()
         .map_err(|e| format!("Failed to invoke PowerShell: {e}"))?;
     if out.status.success() {
@@ -1429,7 +1440,7 @@ pub fn probe_primary_gpu() -> (String, String) {
     let ps = "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name + '|' + $_.DriverVersion }";
     let Ok(out) = std::process::Command::new("powershell")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps])
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null())
         .output()
     else {
         return ("Direct3D 12 GPU".into(), String::new());
@@ -1572,7 +1583,7 @@ pub fn prompt_text_input(title: &str, prompt: &str, default_val: &str) -> Option
     );
     let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null())
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -1587,7 +1598,7 @@ pub fn probe_vram_gb() -> f64 {
     let ps = r"(Get-ItemProperty -Path 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -Name 'HardwareInformation.qwMemorySize' -ErrorAction SilentlyContinue | Measure-Object -Property 'HardwareInformation.qwMemorySize' -Maximum).Maximum";
     let Ok(out) = std::process::Command::new("powershell")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps])
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null())
         .output()
     else {
         return 0.0;
