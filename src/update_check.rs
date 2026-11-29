@@ -1,7 +1,7 @@
 //! Non-blocking 1-Click Update Check.
 //!
 //! Background check on startup (never freezes UI, suspended while the game runs) against BOTH:
-//! - GameMaster6 GitHub Releases (this app)
+//! - Game Master 6 GitHub Releases (this app)
 //! - `trustno1-coder/VIctory-NVIDIA` latest upstream commit vs local runner commit
 //!
 //! One-click runner update backs up saves first, backs up `victory.exe` -> `victory.exe.bak`,
@@ -12,7 +12,7 @@ use std::thread;
 
 pub const VICTORY_NVIDIA_REPO: &str = "trustno1-coder/VIctory-NVIDIA";
 /// Known upstream baseline commit tracked by this build (Phase 1).
-pub const VICTORY_NVIDIA_BASELINE_COMMIT: &str = "f4608f0c5d";
+pub const VICTORY_NVIDIA_BASELINE_COMMIT: &str = "829188e969ffd2907e5867c5d9aca29bd91cb1b6";
 
 #[derive(Clone, Debug, Default)]
 pub struct UpdateStatus {
@@ -32,12 +32,12 @@ impl UpdateStatus {
     }
 }
 
-/// App releases repo (GameMaster6 GitHub Releases). Read from env to stay generic.
+/// Repository for update checks and the Releases link. Forks may set GM_SELF_RELEASES_REPO.
 pub fn self_releases_repo() -> String {
     std::env::var("GM_SELF_RELEASES_REPO")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "gamemaster/game-master-6".to_string())
+        .unwrap_or_else(|| "divyeshganta/game-master-6".to_string())
 }
 
 /// Spawns a NON-BLOCKING background thread. Caller must NOT call while game is running (suspended).
@@ -139,14 +139,14 @@ mod tests {
     #[test]
     fn version_gt_compares_semver() {
         assert!(version_gt("1.6.0", "1.5.1"));
-        assert!(version_gt("1.6.0", "1.5.0"));
+        assert!(version_gt("16.5.0", "16.4.0"));
         assert!(!version_gt("1.6.0", "1.6.0"));
         assert!(!version_gt("1.5.0", "1.6.0"));
     }
 
     #[test]
     fn offline_check_is_nonblocking_and_immediate() {
-        let rx = check_updates_nonblocking("1.6.0".into(), "f4608f0c5d".into(), true);
+        let rx = check_updates_nonblocking("16.5.0".into(), "f4608f0c5d".into(), true);
         let st = rx.recv().unwrap();
         assert!(st.checked_offline);
         assert!(!st.update_available_pill());
@@ -155,7 +155,7 @@ mod tests {
     #[test]
     fn victory_nvidia_repo_is_primary() {
         assert_eq!(VICTORY_NVIDIA_REPO, "trustno1-coder/VIctory-NVIDIA");
-        assert_eq!(VICTORY_NVIDIA_BASELINE_COMMIT, "f4608f0c5d");
+        assert_eq!(VICTORY_NVIDIA_BASELINE_COMMIT, "829188e969ffd2907e5867c5d9aca29bd91cb1b6");
     }
 
     #[test]

@@ -101,7 +101,7 @@ impl HudOverlay {
             | WS_EX_TRANSPARENT
             | WS_EX_TOOLWINDOW
             | WS_EX_NOACTIVATE;
-        let title = wide("Game Performance HUD");
+        let title = wide("GM6 Performance HUD");
         let (w, h) = dims_for_mode(1);
         let hwnd = CreateWindowExW(
             ex_style,
@@ -186,7 +186,7 @@ impl HudOverlay {
         }
         let world_tag = if draws >= 500 { "WORLD" } else { "MENU" };
         let summary = format!(
-            "Title · {:.1} FPS [{world_tag}] · {:.1}ms (GPU {:.1}ms) · RAM {:.1}G",
+            "EDITION VI · {:.1} FPS [{world_tag}] · {:.1}ms (GPU {:.1}ms) · RAM {:.1}G",
             fps, frame_ms, gpu_ms, ws_gb
         );
         if let Ok(mut g) = HUD_STATE.lock() {
@@ -428,7 +428,7 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lp
     }
 }
 
-// ─── v15.2 gm V-Style Click-Through Crosshair Overlay ─────────────────────
+// ─── v15.2 Classic Click-Through Crosshair Overlay ─────────────────────
 static CROSSHAIR_AIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct CrosshairOverlay {
@@ -464,7 +464,7 @@ impl CrosshairOverlay {
             | WS_EX_TRANSPARENT
             | WS_EX_TOOLWINDOW
             | WS_EX_NOACTIVATE;
-        let title = wide("Game Reticle");
+        let title = wide("GM6 Reticle");
         let hwnd = CreateWindowExW(
             ex_style,
             class.as_ptr(),

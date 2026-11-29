@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 
 use crate::runners::RunnerKind;
 
+/// Single source of truth for the app version: Cargo.toml (never a hardcoded copy).
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub exe: String,
@@ -28,8 +31,11 @@ pub struct Settings {
     pub isolated_cache: bool,
     pub offline_mode: bool,
     pub viper_mods: bool, // VIper mod framework bridge on the PLAY tab
+    pub map_reticle_fix: bool,
     pub game_kbm: bool,   // GAME KBM: OFF => mouse/pad-only game, keyboard reserved for VIper menu
-    pub frame_pacer: u32, // 0 = uncapped, 24 / 30 / 36 FPS cap for smooth 2x FG presentation
+    pub faces_fix: bool,  // Faces & Texture Fix: keep face-mesh relocation, scrub chromatic probe garbage
+    pub frame_pacer: u32, // 0 = uncapped (1000/1000), 30 / 24 FPS cap for smooth FG presentation
+    pub config_version: u32, // 0 = legacy v1.x file, 2 = migrated/current format
     pub memory_stack: bool, // emit verified VICTORY_SLOT_EVICT / ALLOCATOR_TRIM / BUDGET_PACK flags
     pub mfg_unlocker: bool, // opt-in DLSS MFG on RTX 20/30 (third-party unlocker)
     pub auto_backup_before_mods: bool, // zip saves before a modded launch
@@ -77,7 +83,7 @@ pub struct Settings {
     pub queue2_landing_mb: String,       // "48", "96", "128" -> VICTORY_QUEUE2_LANDING_MB
     pub ambient_shade: String,           // VICTORY_AMBIENT_SHADE
     pub last_prepared_runner_sig: String,// "size:mtime" of runner that last prepared cache
-    // v15.2 hardware-adaptive & verified victory residency/pipeline settings
+    // v15.2 hardware-adaptive & verified ALT residency/pipeline settings
     pub active_preset: String,           // "low", "balanced", "high", "custom"
     pub card_buffers_mb: String,         // "", "256", "512", "1024", "2048", "4096" -> VICTORY_CARD_BUFFERS_MB
     pub texture_room_percent: String,    // "88".."97" -> VICTORY_TEXTURE_ROOM_PERCENT
@@ -137,8 +143,12 @@ impl Default for Settings {
             isolated_cache: false,
             offline_mode: false,
             viper_mods: false,
+            map_reticle_fix: false,
             game_kbm: false,
+            faces_fix: true,
+            // UNCAPPED by default. Never silently fall back to 24 FPS / 41667 us.
             frame_pacer: 0,
+        config_version: 2,
             memory_stack: true,
             mfg_unlocker: false,
             auto_backup_before_mods: true,
@@ -234,12 +244,37 @@ impl Settings {
         let Ok(text) = fs::read_to_string(Self::path()) else {
             return Self::default();
         };
-        Self::parse_from_str(&text)
+        let mut s = Self::parse_from_str(&text);
+        if s.migrate_v1_to_v2() {
+            // Persist once, then rewrite every discovered F1 mirror so stale
+            // 24 FPS / 41667 us values can never leak back on the next launch.
+            let _ = s.save();
+            let _ = crate::runners::sync_all_victory_settings(&s);
+        }
+        s
+    }
+
+    /// One-time upgrade from a legacy v1.x settings file. A v2 user who later
+    /// explicitly picks 24 FPS is never touched.
+    pub fn migrate_v1_to_v2(&mut self) -> bool {
+        if self.config_version >= 2 {
+            return false;
+        }
+        if self.frame_pacer == 24 {
+            self.frame_pacer = 0; // uncapped: 1000 / VICTORY_FRAME_INTERVAL_US=1000
+        }
+        self.pad_bridge = false; // retired in favor of 60% keyboard Tab + WASD + Enter
+        if self.display_mode.trim().is_empty() {
+            self.display_mode = "1920x1080".into();
+        }
+        self.config_version = 2;
+        true
     }
 
     pub fn parse_from_str(text: &str) -> Self {
         let mut s = Self::default();
         let mut explicit_upscaler_enabled: Option<bool> = None;
+        let mut saw_config_version = false;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -285,8 +320,15 @@ impl Settings {
                     "isolated_cache" => s.isolated_cache = parse_bool(v),
                     "offline_mode" => s.offline_mode = parse_bool(v),
                     "viper_mods" => s.viper_mods = parse_bool(v),
+                    "map_reticle_fix" => s.map_reticle_fix = parse_bool(v),
                     "game_kbm" => s.game_kbm = parse_bool(v),
+                    "faces_fix" => s.faces_fix = parse_bool(v),
                     "frame_pacer" => s.frame_pacer = v.parse::<u32>().unwrap_or(0),
+                    // Absent in every legacy v1.x file; default already 2 for fresh installs.
+                    "config_version" => {
+                        s.config_version = v.parse::<u32>().unwrap_or(0);
+                        saw_config_version = true;
+                    }
                     "memory_stack" => s.memory_stack = parse_bool(v),
                     "mfg_unlocker" => s.mfg_unlocker = parse_bool(v),
                     "auto_backup_before_mods" => s.auto_backup_before_mods = parse_bool(v),
@@ -371,6 +413,10 @@ impl Settings {
             }
         }
         s.upscaler_enabled = explicit_upscaler_enabled.unwrap_or(!s.upscaler_dir.trim().is_empty());
+        // A settings file written by v1.x has no config_version; treat it as legacy.
+        if !saw_config_version {
+            s.config_version = 0;
+        }
 
         if !s.resolved_runner().is_file() {
             let beside = Self::app_dir().join("GameRunner.exe");
@@ -381,9 +427,11 @@ impl Settings {
         s
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    /// Serialized settings text. Exposed for tests so no test has to write to the
+    /// live `GameMaster.settings` next to the executable.
+    pub fn to_settings_text(&self) -> String {
         let mut text = format!(
-            "# Game - GameMaster6 v1.7.0 settings\n\
+            "# EDITION VI - Game Master v{APP_VERSION} settings\n\
              exe={}\n\
              game_dir={}\n\
              runner={}\n\
@@ -471,8 +519,11 @@ impl Settings {
              framegen_x={}\n\
              frame_interval_us={}\n\
              viper_mods={}\n\
+             map_reticle_fix={}\n\
              game_kbm={}\n\
+             faces_fix={}\n\
              frame_pacer={}\n\
+             config_version={}\n\
              pad_bridge={}\n\
              menu_combo={}\n\
              pad_menu_combo={}\n\
@@ -568,8 +619,11 @@ impl Settings {
             self.framegen_x,
             self.frame_interval_us.trim(),
             bstr(self.viper_mods),
+            bstr(self.map_reticle_fix),
             bstr(self.game_kbm),
+            bstr(self.faces_fix),
             self.frame_pacer,
+            self.config_version,
             bstr(self.pad_bridge),
             bstr(self.menu_combo),
             self.pad_menu_combo,
@@ -584,6 +638,11 @@ impl Settings {
                 text.push_str(&format!("runner_env.{}={}\n", id.trim(), val.trim()));
             }
         }
+        text
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let text = self.to_settings_text();
         let dest = Self::path();
         let tmp = Self::app_dir().join("GameMaster.settings.tmp");
         if fs::write(&tmp, &text).is_ok() {
@@ -674,6 +733,40 @@ impl Settings {
         if self.framegen_x > 0 && self.dlss_mode.trim().eq_ignore_ascii_case("off") {
             self.dlss_mode = "quality".into();
         }
+    }
+
+    /// PLAY-tab quick cycle: FG 2x / 3x / 4x / OFF (never 5x-6x from the quick strip).
+    pub fn cycle_framegen_quick(&mut self) -> u32 {
+        self.framegen_x = match self.framegen_x {
+            0 | 4 => 2,
+            2 => 3,
+            _ => 4,
+        };
+        if self.framegen_x > 0 && self.dlss_mode.trim().eq_ignore_ascii_case("off") {
+            self.dlss_mode = "quality".into();
+        }
+        self.framegen_x
+    }
+
+    /// PLAY-tab quick cycle: UNCAPPED (0) / 30 FPS / 24 FPS. 36 is still parsed
+    /// from older settings files, but is no longer offered on the quick strip.
+    pub fn cycle_frame_pacer_quick(&mut self) -> u32 {
+        self.frame_pacer = match self.frame_pacer {
+            30 => 24,
+            24 => 0,
+            _ => 30,
+        };
+        self.frame_pacer
+    }
+
+    /// PLAY-tab resolution toggle: 1080p <-> 1440p.
+    pub fn toggle_play_resolution(&mut self) -> &'static str {
+        self.display_mode = if self.display_mode.trim() == "1920x1080" {
+            "2560x1440".into()
+        } else {
+            "1920x1080".into()
+        };
+        self.display_mode_label()
     }
 
     pub fn resolved_runner(&self) -> PathBuf {
@@ -1114,6 +1207,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn v1_settings_auto_migrates_24fps_and_pad_bridge_once() {
+        let legacy = "frame_pacer=24\npad_bridge=true\n";
+        let mut s = Settings::parse_from_str(legacy);
+        assert_eq!(s.config_version, 0, "legacy file has no config_version");
+        assert!(s.migrate_v1_to_v2(), "migration must run once");
+        assert_eq!(s.frame_pacer, 0, "legacy 24 FPS cap must become uncapped");
+        assert!(!s.pad_bridge, "retired controller bridge must be disabled");
+        assert_eq!(s.config_version, 2);
+        assert!(!s.migrate_v1_to_v2(), "migration must be one-shot");
+        assert!(s.to_settings_text().contains("config_version=2\n"));
+    }
+
+    #[test]
+    fn v2_explicit_user_24fps_is_preserved() {
+        let v2 = "config_version=2\nframe_pacer=24\npad_bridge=true\n";
+        let mut s = Settings::parse_from_str(v2);
+        assert!(!s.migrate_v1_to_v2(), "v2 settings must never be rewritten");
+        assert_eq!(s.frame_pacer, 24, "explicit v2 24 FPS choice must survive");
+        assert!(s.pad_bridge, "explicit v2 pad bridge choice must survive");
+        assert_eq!(s.config_version, 2);
+    }
+
+    #[test]
     fn settings_handles_empty_long_and_unicode_paths() {
         let mut s = Settings::default();
         s.exe = String::new();
@@ -1141,7 +1257,7 @@ mod tests {
             console=series-x\n\
             input_mode=kbm\n\
             keymap=A=Enter,B=Back\n\
-            keymap_preset=gm-pc\n\
+            keymap_preset=pc\n\
             mouse_aim=true\n\
             mouse_sens=1.5\n\
             mouse_lock=true\n\
@@ -1157,5 +1273,58 @@ mod tests {
         assert_eq!(s.dlss_mode, "balanced");
         assert_eq!(s.framegen_x, 2);
         assert!(s.auto_backup_before_update);
+    }
+
+    #[test]
+    fn version_label_comes_from_cargo() {
+        assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
+        let text = Settings::default().to_settings_text();
+        assert!(text.starts_with(&format!("# EDITION VI - Game Master v{APP_VERSION} settings\n")));
+    }
+
+    #[test]
+    fn frame_pacer_defaults_to_uncapped_and_quick_cycle_is_uncapped_30_24() {
+        let s = Settings::default();
+        assert_eq!(s.frame_pacer, 0, "default must never silently cap at 24 FPS");
+        let mut s = s;
+        assert_eq!(s.cycle_frame_pacer_quick(), 30);
+        assert_eq!(s.cycle_frame_pacer_quick(), 24);
+        assert_eq!(s.cycle_frame_pacer_quick(), 0);
+        let text = s.to_settings_text();
+        assert!(text.contains("frame_pacer=0\n"));
+        assert_eq!(Settings::parse_from_str("frame_pacer=24\n").frame_pacer, 24);
+    }
+
+    #[test]
+    fn faces_fix_defaults_on_and_round_trips_as_bool() {
+        assert!(Settings::default().faces_fix);
+        assert!(Settings::parse_from_str("faces_fix=1\n").faces_fix);
+        assert!(!Settings::parse_from_str("faces_fix=0\n").faces_fix);
+        let text = Settings::default().to_settings_text();
+        assert!(text.contains("faces_fix=1\n"), "faces_fix must be serialized like other bools");
+        assert!(!Settings::default().pad_bridge, "pad bridge stays off by default");
+    }
+
+    #[test]
+    fn settings_have_no_remote_catalog_config() {
+        let key = concat!("market", "place_url=");
+        let text = Settings::default().to_settings_text();
+        assert!(!text.contains(key), "no remote catalog setting is emitted");
+        let legacy = format!("{key}https://example.invalid/custom\n");
+        let parsed = Settings::parse_from_str(&legacy);
+        assert!(!parsed.to_settings_text().contains(key), "legacy key stays ignored");
+    }
+
+    #[test]
+    fn quick_framegen_cycles_only_2_3_4_and_resolution_toggles_1080_1440() {
+        let mut s = Settings::default();
+        s.framegen_x = 0; // default is 2x; start from OFF to assert the full cycle
+        assert_eq!(s.cycle_framegen_quick(), 2);
+        assert_eq!(s.cycle_framegen_quick(), 3);
+        assert_eq!(s.cycle_framegen_quick(), 4);
+        assert_eq!(s.cycle_framegen_quick(), 2);
+        s.display_mode = "2560x1440".into();
+        assert_eq!(s.toggle_play_resolution(), "1920 × 1080");
+        assert_eq!(s.toggle_play_resolution(), "2560 × 1440");
     }
 }

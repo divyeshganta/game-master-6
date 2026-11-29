@@ -898,32 +898,6 @@ pub fn analyze_session_log(runner_name: &str, log_path: &Path, sys: &SystemInfo,
     }
 }
 
-/// v1.6.2: one-line bottleneck verdict for the LAST SESSION card.
-/// Compares `out of VRAM (39)` against Streamline `>100.00ms` resets in the newest log.
-pub fn session_bottleneck_verdict() -> String {
-    let latest = fs::read_dir(logs_dir())
-        .ok()
-        .and_then(|rd| {
-            rd.flatten()
-                .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("log"))
-                .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
-                .map(|e| e.path())
-        });
-    let Some(path) = latest else {
-        return "No session log to analyse".into();
-    };
-    let text = fs::read_to_string(&path).unwrap_or_default();
-    let vram_errors = text.matches("out of VRAM (39)").count();
-    let streamline_resets = text.matches(">100.00ms").count();
-    if vram_errors == 0 && streamline_resets == 0 {
-        "Healthy \u{00B7} 0 VRAM errors".into()
-    } else if vram_errors > streamline_resets {
-        "VRAM Ceiling \u{2014} lower Texture Room %".into()
-    } else {
-        "CPU/Sync Bound \u{2014} keep 2x FG on".into()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -931,10 +905,8 @@ mod tests {
     #[test]
     fn real_world_fps_and_error_counts() {
         let lines: Vec<String> = vec![
-            // Real per-frame lines captured from %LOCALAPPDATA%\victory\logs.
             "2026-11-27T23:31:30Z INFO victory_gpu::host: 600.0 fps, 1.7 ms/frame (0.2 preparing; 0.0 on the GPU), 10 draws/frame, dropped 0".into(),
             "2026-11-27T23:31:35Z INFO victory_gpu::host: 631.2 fps, 1.6 ms/frame (0.1 preparing; 0.0 on the GPU), 13 draws/frame, dropped 0".into(),
-            // Noise that must not drag the average down to 0.3.
             "2026-11-27T23:31:36Z INFO victory_gpu::host: 0.3 fps, 3000.0 ms/frame, 0 draws/frame".into(),
             "2026-11-27T23:31:37Z INFO victory_gpu::host: 30.0 fps, 33.0 ms/frame, 0 draws/frame".into(),
             "WARN victory_gpu::host: out of VRAM (39): budget hit".into(),

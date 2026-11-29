@@ -400,7 +400,7 @@ pub fn detect_active_preset(s: &Settings, sys: &SystemInfo) -> PresetKind {
 mod tests {
     use super::*;
     use crate::diagnostics::{GpuArch, SystemInfo};
-    use crate::launcher::build_victory_env;
+    use crate::launcher::build_alt_env;
 
     fn sys(arch: GpuArch, vram: f64) -> SystemInfo {
         let mut s = SystemInfo::default();
@@ -539,8 +539,8 @@ mod tests {
             assert!(s.mouse_capture, "VICTORY_MOUSE_CAPTURE=1 {kind:?}");
             assert_eq!(s.frame_interval_us, "1000", "VICTORY_FRAME_INTERVAL_US=1000 {kind:?}");
             assert!(s.card_room_for_targets_mb.is_empty(), "NO VICTORY_CARD_ROOM_FOR_TARGETS_MB {kind:?}");
-            // FPS/MENU invariants emitted by launcher; verify build_victory_env wiring
-            let env = build_victory_env(&s);
+            // FPS/MENU invariants emitted by launcher; verify build_alt_env wiring
+            let env = build_alt_env(&s);
             let get = |k: &str| env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
             assert_eq!(get("VICTORY_ASYNC_SUBMIT"), Some("1"));
             assert_eq!(get("VICTORY_THIN"), Some("1"));

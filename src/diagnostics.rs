@@ -85,6 +85,8 @@ pub fn is_nvidia_gpu(gpu_name: &str) -> bool {
     if lower.trim().is_empty() {
         return false;
     }
+    // Never treat a discrete NVIDIA adapter as non-NVIDIA just because an
+    // integrated Intel/AMD adapter is also listed on a hybrid laptop.
     lower.contains("nvidia")
         || lower.contains("geforce")
         || lower.contains("rtx")
@@ -400,7 +402,7 @@ fn friendly_proc_name(exe: &str) -> Option<String> {
         "runtimebroker", "shellexperiencehost", "startmenuexperiencehost", "textinputhost",
         "taskhostw", "ctfmon", "conhost", "audiodg", "spoolsv", "msmpeng", "nissrv",
         "securityhealthservice", "wmiprvse", "tasklist", "gamemaster", "game master",
-        "victory", "victory-diag", "gamerunner", "game_native_master", "sihost", "dllhost",
+        "victory", "victory-diag", "gamerunner", "game_title_master", "sihost", "dllhost",
         "dashost", "wlanext", "spoolsv", "nvcontainer", "nvdisplay.container",
     ];
     if base.is_empty() || IGNORE.contains(&base) {
@@ -422,7 +424,7 @@ fn friendly_proc_name(exe: &str) -> Option<String> {
     Some(nice.to_string())
 }
 
-/// Probes top memory-consuming user processes (excluding system processes and GameMaster6).
+/// Probes top memory-consuming user processes (excluding system processes and Game Master).
 pub fn probe_top_ram_apps() -> Vec<(String, f64)> {
     let mut list = std::process::Command::new("tasklist");
     list.args(["/FO", "CSV", "/NH"]);
@@ -461,7 +463,7 @@ pub fn probe_top_ram_apps() -> Vec<(String, f64)> {
         .collect()
 }
 
-/// v1.6.2: the first run may record pipelines before they are warmed. Show a green tip.
+/// v16.5.2: the first run may record pipelines before they are warmed. Show a green tip.
 fn first_run_pipelines_pending(s: &Settings) -> bool {
     let app = Settings::app_dir();
     let cache = crate::runners::cache_dir_for(
@@ -489,7 +491,7 @@ pub fn compute_system_tip(
     top_apps: &[(String, f64)],
     on_battery: bool,
 ) -> (bool, String) {
-    // v1.6.2: 16 GB RAM safety — recommend the VIRTUAL MEM button in SETTINGS.
+    // v16.5.2: 16 GB RAM safety — recommend the VIRTUAL MEM button in SETTINGS.
     if sys.total_ram_gb > 0.1 && sys.total_ram_gb <= 18.0 && sys.avail_commit_gb < 28.0 {
         return (
             true,
@@ -733,7 +735,7 @@ pub fn export_report(s: &Settings, sys: &SystemInfo, audit: &AssetAudit, data_la
     let path = dir.join(format!("system-report-{}.txt", local_timestamp_filename()));
     let mut out = String::new();
     out.push_str("============================================================\n");
-    out.push_str("  Game - GAME MASTER v15.2  |  LOCAL SYSTEM REPORT\n");
+    out.push_str("  EDITION VI - GAME MASTER v15.2  |  LOCAL SYSTEM REPORT\n");
     out.push_str("============================================================\n");
     out.push_str(&format!("Generated       : {}\n", local_timestamp_human()));
     out.push_str(&format!("App Directory   : {}\n", Settings::app_dir().display()));
@@ -949,7 +951,7 @@ pub fn export_ai_debug_bundle(
     let dir = reports_dir();
     let path = dir.join(format!("ai-debug-bundle-{}.md", local_timestamp_filename()));
     let mut out = String::new();
-    out.push_str("# Game GameMaster6 v15.2 — AI Debug Bundle\n\n");
+    out.push_str("# EDITION VI Game Master v15.2 — AI Debug Bundle\n\n");
     out.push_str(&format!("- **Generated:** {}\n", local_timestamp_human()));
     out.push_str(&format!("- **Build:** {} ({})\n", s.version_label(), data_label));
     out.push_str(&format!("- **Runner:** `{}` ({})\n", s.resolved_runner().display(), s.active_runner_kind().badge()));

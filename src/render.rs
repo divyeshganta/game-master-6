@@ -1,6 +1,6 @@
 use std::ffi::{c_int, c_void};
 
-use crate::config::Settings;
+use crate::config::{Settings, APP_VERSION};
 use crate::diagnostics::{summarize_gpu_timings, AssetAudit, LogEntry, ShaderCensus, SlowShader, SystemInfo};
 use crate::portwatch::PortWatchSnapshot;
 use crate::runners::{runners_dir, DiscoveredRunner};
@@ -108,6 +108,9 @@ pub enum Target {
     CloseShortcuts,
     CycleDlssMode,
     CycleFrameGen,
+    CycleFrameGenQuick,
+    TogglePlayResolution,
+    ToggleMapReticleFix,
     ToggleSkipShader(usize),
     ClearSkipShaders,
     ExportAiBundle,
@@ -124,7 +127,7 @@ pub enum Target {
     AutoEnhance,
     RumblePad(u32),
     SetLogFilter(usize),
-    CopyLogmil,
+    CopyTail,
     ToggleConsoleQuick,
     ToggleHudOverlay,
     CycleHudMode,
@@ -209,33 +212,29 @@ pub enum Target {
     CyclePadMenuCombo,
     ToggleAutoBackupMods,
     EditBindings,
+    ModsSubTab(usize),
+    GateShieldRescan,
+    GateShieldRemoveMod(usize),
+    SuiteToggle(usize),
+    SuitePagePrev,
+    SuitePageNext,
+    /// Crash auto-recovery: one-click SAFE LAUNCH on the stock runner at 1080p.
+    SafeLaunch,
+    DismissRecovery,
 }
 
 pub const SHADER_PRESETS: [&str; 6] = ["AUTO", "64", "128", "256", "512", "1024"];
 pub const LOG_LEVELS: [&str; 4] = ["info", "warn", "diagnostics", "trace"];
 pub const TUNING_SCROLL_STEP: usize = 32;
 
-/// Compact a verbose runner log line for the small LIVE ACTIVITY preview:
-/// `[HH:MM:SS] message`, with the ISO timestamp and level word removed.
-fn compact_log_line(line: &str) -> String {
-    let t = line.trim();
-    let time = t
-        .find('T')
-        .and_then(|p| t.get(p + 1..p + 9))
-        .filter(|s| s.bytes().all(|b| b.is_ascii_digit() || b == b':'))
-        .unwrap_or("");
-    let mut rest = t.find('Z').map_or(t, |z| &t[z + 1..]).trim();
-    for level in ["INFO ", "WARN ", "ERROR ", "DEBUG ", "TRACE "] {
-        if let Some(r) = rest.strip_prefix(level) {
-            rest = r;
-            break;
-        }
-    }
-    if time.is_empty() {
-        rest.to_string()
-    } else {
-        format!("[{time}] {rest}")
-    }
+/// Benchmark Leaderboard only: aborted / crashed-in-the-first-seconds sessions
+/// (<10 s) are noise, not a benchmark. Shared by paint and the unit test.
+pub fn leaderboard_sessions(sessions: &[SessionRecord]) -> Vec<SessionRecord> {
+    sessions
+        .iter()
+        .filter(|s| s.duration_secs >= 10)
+        .cloned()
+        .collect()
 }
 
 pub fn tuning_max_scroll(client_h: c_int) -> usize {
@@ -248,8 +247,8 @@ pub fn tuning_max_scroll(client_h: c_int) -> usize {
 /// Short badge for the active compatibility runner, used in status text.
 pub fn runner_badge(settings: &Settings) -> &'static str {
     let r = settings.resolved_runner().to_string_lossy().to_ascii_lowercase();
-    if r.contains("victory") {
-        "victory"
+    if r.contains("alt") {
+        "ALT"
     } else if r.contains("ztrx") {
         "ZTRX"
     } else if r.contains("diag") {
@@ -474,6 +473,8 @@ pub struct RenderContext<'a> {
     pub shader_census: &'a ShaderCensus,
     pub census_running: bool,
     pub last_crash: Option<&'a (String, String, std::path::PathBuf)>,
+    /// Non-intrusive crash auto-recovery reason; enables the SAFE LAUNCH banner.
+    pub recovery: Option<&'a str>,
     /// Warning text the user has already dismissed (banner stays hidden until it changes).
     pub dismissed_warning: Option<&'a str>,
     pub adv_collapsed: [bool; 6],
@@ -494,6 +495,12 @@ pub struct RenderContext<'a> {
     pub viper_panel: bool,
     pub viper_status: &'a str,
     pub viper_update_ready: bool,
+    pub mods_sub: usize,
+    pub mod_shields: &'a [crate::gateshield::ShieldReport],
+    pub suite_mods: &'a [crate::first_party::SuiteModule],
+    pub suite_status: &'a str,
+    pub market_scroll: usize,
+    pub repatch_needed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -671,9 +678,11 @@ unsafe fn draw_nav_icon(hdc: HDC, idx: usize, cx: c_int, cy: c_int, col: DWORD) 
             let br = CreateSolidBrush(col);
             FrameRect(hdc, &r, br);
             DeleteObject(br);
+            // terminal prompt ">" + cursor "_"
             draw_line(hdc, cx - 6, cy - 4, cx - 2, cy, col, 2);
             draw_line(hdc, cx - 2, cy, cx - 6, cy + 4, col, 2);
             draw_line(hdc, cx, cy + 4, cx + 6, cy + 4, col, 2);
+            // wrench accent
             draw_line(hdc, cx + 4, cy - 6, cx + 8, cy - 2, col, 2);
             draw_line(hdc, cx + 8, cy - 2, cx + 5, cy + 1, col, 2);
         }
@@ -834,7 +843,7 @@ pub unsafe fn paint(hdc: HDC, w: c_int, h: c_int, ctx: &RenderContext) -> Vec<(R
     );
     draw_text(
         hdc,
-        "v1.9.2",
+        APP_VERSION,
         RECT::new(20, h - 40, 104, h - 20),
         ctx.fonts.small_bold,
         COL_DIM,
@@ -852,8 +861,8 @@ pub unsafe fn paint(hdc: HDC, w: c_int, h: c_int, ctx: &RenderContext) -> Vec<(R
     // 4. Top Header Bar
     draw_text(
         hdc,
-        "GAME MASTER 6",
-        RECT::new(main_l, 16, main_l + 380, 50),
+        "GAME MASTER",
+        RECT::new(main_l, 16, main_l + 260, 50),
         ctx.fonts.title,
         COL_WHITE,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -872,7 +881,7 @@ pub unsafe fn paint(hdc: HDC, w: c_int, h: c_int, ctx: &RenderContext) -> Vec<(R
     } else {
         "CACHE NOT PREPARED".into()
     };
-    let header_sub = format!("v1.9.2 · {phase_txt}");
+    let header_sub = format!("v{APP_VERSION} · {phase_txt}");
     draw_text(
         hdc,
         &header_sub,
@@ -993,6 +1002,8 @@ fn hover_hint_text(target: Target) -> Option<&'static str> {
         Target::None => None,
         Target::Prepare => Some("PREPARE CACHE: Pre-translates shaders (--jobs) and pre-warms GPU pipelines so gameplay has zero compile stutter."),
         Target::LaunchOrStop => Some("LAUNCH: Starts the active runner with synced settings, shared save vault, and automatic DLSS/Streamline wiring."),
+        Target::SafeLaunch => Some("SAFE LAUNCH: Starts the stock runner at 1080p with mods off. Never rewrites your saved profile, settings, or saves."),
+        Target::DismissRecovery => Some("Dismiss the recovery suggestion without changing anything."),
         Target::ApplyPreset(2) => Some("LOW PRESET: 1280x720, DLSS Balanced, lowest VRAM footprint (78% tex room on 6 GB) for maximum headroom."),
         Target::ApplyPreset(1) => Some("BALANCED PRESET: Recommended sweet spot (1080p, DLSS Quality, 3x FG / 20 FPS base cap on 12 GB for smooth 60 FPS)."),
         Target::ApplyPreset(0) => Some("HIGH PRESET: Native 2560x1440 Series X fidelity with DLSS Quality + Frame Generation."),
@@ -1006,8 +1017,8 @@ fn hover_hint_text(target: Target) -> Option<&'static str> {
         Target::PinBaseline => Some("PIN BASELINE: Locks your current runner & settings as a safe reference point for ROLLBACK."),
         Target::RollbackBaseline => Some("ROLLBACK: Restores your pinned baseline runner & settings."),
         Target::ExportSaves => Some("EXPORT SAVES (.ZIP): timestamped snapshot of your save data to backups\\saves."),
-        Target::CycleHudMode => Some("HUD: Cycles the F9 click-through GameMaster6 overlay density (Compact / Standard / Minimal)."),
-        Target::ToggleZeroOverhead => Some("MIN ON PLAY: Minimizes GameMaster6 while the game runs to free CPU & VRAM."),
+        Target::CycleHudMode => Some("HUD: Cycles the F9 click-through Game Master overlay density (Compact / Standard / Minimal)."),
+        Target::ToggleZeroOverhead => Some("MIN ON PLAY: Minimizes Game Master while the game runs to free CPU & VRAM."),
         Target::ShowShortcuts => Some("SHORTCUTS (?): View F1 DLSS/FG menu, F3 live stats, F9 HUD, Alt+Enter fullscreen, Win+P & controls."),
         Target::UpdateRunner(_) => Some("UPDATE: Backs up victory.exe, pulls latest git commits, rebuilds release, and updates shader/pipeline cache."),
         Target::RollbackRunner(_) => Some("ROLLBACK: Restores the previous victory.exe.bak binary for this runner."),
@@ -1016,8 +1027,8 @@ fn hover_hint_text(target: Target) -> Option<&'static str> {
     }
 }
 
-/// Pure, testable geometry for the flagship MODS dashboard. Paint and the
-/// shared `hits` list both consume these exact RECTs, so clicks match pixels.
+/// Pure, testable geometry for the MODS dashboard. Paint and the shared `hits`
+/// list both consume these exact RECTs, so clicks match pixels.
 #[derive(Clone)]
 pub struct ModsLayout {
     pub header: RECT,
@@ -1027,22 +1038,37 @@ pub struct ModsLayout {
     pub rollback_btn: RECT,
     pub strip: RECT,
     pub mods_pill: RECT,
-    pub pad_pill: RECT,
     pub kbm_pill: RECT,
     pub patched_pill: RECT,
     pub grid_rect: RECT,
     pub left_col: RECT,
     pub right_col: RECT,
-    pub safety_card: RECT,
     pub guide_card: RECT,
-    pub cycle_btn: RECT,
-    pub toggle_rows: [RECT; 4],
-    pub toggle_pills: [RECT; 4],
-    pub guide_cols: [RECT; 3],
-    pub guide_rows: [RECT; 6],
+    pub guide_rows: [RECT; 11],
+    pub guide_keys: [RECT; 11],
+    pub backup_row: RECT,
+    pub backup_pill: RECT,
+    pub shield_row: RECT,
+    pub shield_pill: RECT,
+    pub shield_rescan: RECT,
     pub footer_tip: RECT,
+    pub subtab_installed: RECT,
+    pub subtab_market: RECT,
+    pub page_prev: RECT,
+    pub page_next: RECT,
+    pub page_label: RECT,
     pub mod_rows: Vec<RECT>,
     pub mod_pills: Vec<RECT>,
+    pub mod_shield_pills: Vec<RECT>,
+    pub mod_remove_pills: Vec<RECT>,
+}
+
+/// Paging is bounded: never return a start index that would show an empty page
+/// while items remain, and never run past the end of the list.
+pub fn clamp_market_scroll(scroll: usize, item_count: usize, page_size: usize) -> usize {
+    let page = page_size.max(1);
+    let max_start = item_count.saturating_sub(page);
+    scroll.min(max_start)
 }
 
 pub fn compute_mods_layout(r: RECT, mod_count: usize) -> ModsLayout {
@@ -1061,8 +1087,7 @@ pub fn compute_mods_layout(r: RECT, mod_count: usize) -> ModsLayout {
     let py = strip.top + 7;
     let ph = 30;
     let mods_pill = RECT::new(strip.left + 10, py, strip.left + 138, py + ph);
-    let pad_pill = RECT::new(mods_pill.right + gap, py, mods_pill.right + gap + 150, py + ph);
-    let kbm_pill = RECT::new(pad_pill.right + gap, py, pad_pill.right + gap + 190, py + ph);
+    let kbm_pill = RECT::new(mods_pill.right + gap, py, mods_pill.right + gap + 220, py + ph);
     let patched_pill = RECT::new(strip.right - 170, py, strip.right - 10, py + ph);
 
     let grid_rect = RECT::new(r.left + pad, strip.bottom + gap, r.right - pad, r.bottom - 16);
@@ -1071,45 +1096,49 @@ pub fn compute_mods_layout(r: RECT, mod_count: usize) -> ModsLayout {
     let left_col = RECT::new(grid_rect.left, grid_rect.top, grid_rect.left + left_w, grid_rect.bottom);
     let right_col = RECT::new(left_col.right + gap, grid_rect.top, grid_rect.right, grid_rect.bottom);
 
-    let safety_card = RECT::new(right_col.left, right_col.top, right_col.right, right_col.top + 250);
-    let guide_card = RECT::new(right_col.left, safety_card.bottom + gap, right_col.right, right_col.bottom);
-    let cycle_btn = RECT::new(safety_card.right - 112, safety_card.top + 10, safety_card.right - 12, safety_card.top + 34);
-    let mut toggle_rows = [RECT::new(0, 0, 0, 0); 4];
-    let mut toggle_pills = [RECT::new(0, 0, 0, 0); 4];
-    for (i, row) in toggle_rows.iter_mut().enumerate() {
-        let y = safety_card.top + 46 + (i as i32) * 50;
-        *row = RECT::new(safety_card.left + 10, y, safety_card.right - 10, y + 42);
-        toggle_pills[i] = RECT::new(row.right - 68, y + 9, row.right - 10, y + 33);
-    }
-
-    let inner = (guide_card.width() - 24).max(120);
-    let w0 = inner * 34 / 100;
-    let w1 = inner * 36 / 100;
-    let col_gap = 4;
-    let x0 = guide_card.left + 12;
-    let c0r = x0 + w0;
-    let x1 = c0r + col_gap;
-    let c1r = x1 + w1;
-    let x2 = c1r + col_gap;
-    let gy = guide_card.top + 42;
-    let guide_cols = [
-        RECT::new(x0, gy, c0r, gy + 24),
-        RECT::new(x1, gy, c1r, gy + 24),
-        RECT::new(x2, gy, guide_card.right - 12, gy + 24),
-    ];
-    let mut guide_rows = [RECT::new(0, 0, 0, 0); 6];
+    // One clean right-hand card: keyboard guide + safety toggles + GateShield.
+    let guide_card = right_col;
+    let rgap = 4;
+    let guide_count = 11;
+    let rh = ((guide_card.height() - 174) / guide_count as i32 - rgap).clamp(16, 28);
+    let gy = guide_card.top + 46;
+    let mut guide_rows = [RECT::new(0, 0, 0, 0); 11];
+    let mut guide_keys = [RECT::new(0, 0, 0, 0); 11];
     for (i, row) in guide_rows.iter_mut().enumerate() {
-        let y = gy + 28 + (i as i32) * 30;
-        *row = RECT::new(guide_card.left + 10, y, guide_card.right - 10, y + 28);
+        let y = gy + (i as i32) * (rh + rgap);
+        *row = RECT::new(guide_card.left + 10, y, guide_card.right - 10, y + rh);
+        guide_keys[i] = RECT::new(row.right - 126, y + 1, row.right - 8, y + rh - 1);
     }
-    let footer_tip = RECT::new(guide_card.left + 12, guide_card.bottom - 30, guide_card.right - 12, guide_card.bottom - 8);
+    let rows_bottom = gy + guide_count as i32 * (rh + rgap);
+    let backup_row = RECT::new(guide_card.left + 10, rows_bottom + 6, guide_card.right - 10, rows_bottom + 44);
+    let backup_pill = RECT::new(backup_row.right - 84, backup_row.top + 7, backup_row.right - 10, backup_row.top + 31);
+    let shield_row = RECT::new(guide_card.left + 10, backup_row.bottom + 8, guide_card.right - 10, backup_row.bottom + 46);
+    let shield_pill = RECT::new(shield_row.right - 150, shield_row.top + 7, shield_row.right - 10, shield_row.top + 31);
+    let shield_rescan = RECT::new(shield_row.left + 8, shield_row.top + 7, shield_row.left + 102, shield_row.top + 31);
+    let footer_tip = RECT::new(guide_card.left + 12, guide_card.bottom - 26, guide_card.right - 12, guide_card.bottom - 8);
+
+    let sty = left_col.top + 10;
+    let subtab_installed = RECT::new(left_col.left + 12, sty, left_col.left + 132, sty + 28);
+    let subtab_market = RECT::new(subtab_installed.right + 8, sty, subtab_installed.right + 158, sty + 28);
+    let pgy = sty + 34;
+    let page_prev = RECT::new(left_col.left + 12, pgy, left_col.left + 70, pgy + 26);
+    let page_next = RECT::new(page_prev.right + 6, pgy, page_prev.right + 64, pgy + 26);
+    let page_label = RECT::new(page_next.right + 8, pgy, left_col.right - 12, pgy + 26);
 
     let mut mod_rows = Vec::new();
     let mut mod_pills = Vec::new();
-    for i in 0..mod_count.min(8) {
-        let y = left_col.top + 44 + (i as i32) * 74;
-        let row = RECT::new(left_col.left + 12, y, left_col.right - 12, y + 64);
-        mod_pills.push(RECT::new(row.right - 100, y + 17, row.right - 10, y + 47));
+    let mut mod_shield_pills = Vec::new();
+    let mut mod_remove_pills = Vec::new();
+    let max_fit = (((left_col.bottom - (left_col.top + 80)) / 72).max(1) as usize).min(8);
+    for i in 0..mod_count.min(max_fit) {
+        let y = left_col.top + 80 + (i as i32) * 72;
+        let row = RECT::new(left_col.left + 12, y, left_col.right - 12, y + 62);
+        let pill = RECT::new(row.right - 92, y + 16, row.right - 10, y + 46);
+        let shield = RECT::new(pill.left - 78, y + 18, pill.left - 8, y + 44);
+        let rem = RECT::new(shield.left - 50, y + 18, shield.left - 6, y + 44);
+        mod_pills.push(pill);
+        mod_shield_pills.push(shield);
+        mod_remove_pills.push(rem);
         mod_rows.push(row);
     }
     ModsLayout {
@@ -1120,27 +1149,38 @@ pub fn compute_mods_layout(r: RECT, mod_count: usize) -> ModsLayout {
         rollback_btn,
         strip,
         mods_pill,
-        pad_pill,
         kbm_pill,
         patched_pill,
         grid_rect,
         left_col,
         right_col,
-        safety_card,
         guide_card,
-        cycle_btn,
-        toggle_rows,
-        toggle_pills,
-        guide_cols,
         guide_rows,
+        guide_keys,
+        backup_row,
+        backup_pill,
+        shield_row,
+        shield_pill,
+        shield_rescan,
         footer_tip,
+        subtab_installed,
+        subtab_market,
+        page_prev,
+        page_next,
+        page_label,
         mod_rows,
         mod_pills,
+        mod_shield_pills,
+        mod_remove_pills,
     }
 }
 
 unsafe fn draw_mods_page(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT, Target)>) {
-    let l = compute_mods_layout(r, ctx.mods.len().min(8));
+    let list_len = if ctx.mods_sub == 0 { ctx.mods.len() } else { ctx.suite_mods.len() };
+    let l = compute_mods_layout(r, list_len);
+    let page_size = l.mod_rows.len().max(1);
+    let start = clamp_market_scroll(ctx.market_scroll, list_len, page_size);
+    let pages = ((list_len + page_size - 1) / page_size).max(1);
     rounded_rect(hdc, r, COL_PANEL, COL_BORDER, 14);
 
     // Header: branding left, four compact actions right (inside the header row).
@@ -1151,90 +1191,143 @@ unsafe fn draw_mods_page(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<
     draw_button(hdc, l.check_btn, "CHECK VIPER", ctx.fonts.small_bold, ctx.hover == Target::ViperCheckUpdate, COL_EMERALD, Target::ViperCheckUpdate, hits);
     draw_button(hdc, l.rollback_btn, "ROLLBACK", ctx.fonts.small_bold, ctx.hover == Target::ViperRollback, COL_AMBER, Target::ViperRollback, hits);
 
-    // Master strip: compact inline pills, patched status on the right.
+    // Master strip: MODS / GAME KBM / patch state. PAD BRIDGE was removed.
     rounded_rect(hdc, l.strip, COL_SIDEBAR, COL_BORDER, 10);
     let mods_lbl = if ctx.settings.viper_mods { "MODS: ON" } else { "MODS: OFF" };
-    let pad_lbl = if ctx.settings.pad_bridge { "PAD BRIDGE: ON" } else { "PAD BRIDGE: OFF" };
-    let kbm_lbl = if ctx.settings.game_kbm { "GAME KBM: ON" } else { "GAME KBM: OFF (Menu Only)" };
+    let kbm_lbl = if ctx.settings.game_kbm { "GAME KBM: ON" } else { "GAME KBM: OFF" };
     draw_pill(hdc, l.mods_pill, mods_lbl, ctx.fonts.small_bold, if ctx.settings.viper_mods { COL_EMERALD_BG } else { COL_PANEL }, if ctx.settings.viper_mods { COL_EMERALD } else { COL_MUTED }, if ctx.settings.viper_mods { COL_EMERALD } else { COL_BORDER });
-    draw_pill(hdc, l.pad_pill, pad_lbl, ctx.fonts.small_bold, if ctx.settings.pad_bridge { COL_EMERALD_BG } else { COL_PANEL }, if ctx.settings.pad_bridge { COL_EMERALD } else { COL_MUTED }, if ctx.settings.pad_bridge { COL_EMERALD } else { COL_BORDER });
     draw_pill(hdc, l.kbm_pill, kbm_lbl, ctx.fonts.small_bold, if ctx.settings.game_kbm { COL_PANEL } else { COL_EMERALD_BG }, if ctx.settings.game_kbm { COL_MUTED } else { COL_EMERALD }, if ctx.settings.game_kbm { COL_BORDER } else { COL_EMERALD });
     hits.push((l.mods_pill, Target::ToggleViper));
-    hits.push((l.pad_pill, Target::PadBridgeToggle));
     hits.push((l.kbm_pill, Target::ToggleGameKbm));
-    let ready = crate::viper::patch_is_current(std::path::Path::new(&ctx.settings.exe));
+    let ready = crate::viper::patch_is_current(std::path::Path::new(&ctx.settings.exe)) && !ctx.repatch_needed;
     draw_pill(hdc, l.patched_pill, if ready { "✓ PATCHED & READY" } else { "RE-PATCH NEEDED" }, ctx.fonts.small_bold, if ready { COL_EMERALD_BG } else { COL_AMBER_BG }, if ready { COL_EMERALD } else { COL_AMBER }, if ready { COL_EMERALD } else { COL_AMBER });
 
-    // LEFT COLUMN — installed mods as friendly row cards.
+    // LEFT COLUMN — INSTALLED / FIRST-PARTY SUITE with bounded paging.
     rounded_rect(hdc, l.left_col, COL_SIDEBAR, COL_BORDER, 12);
-    draw_text(hdc, "INSTALLED MODS", RECT::new(l.left_col.left + 14, l.left_col.top + 10, l.left_col.right - 14, l.left_col.top + 34), ctx.fonts.small_bold, COL_ORANGE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    let active = ctx.mods.iter().filter(|m| m.enabled).count();
-    let count_lbl = format!("{active} ACTIVE · {} TOTAL", ctx.mods.len());
-    draw_text(hdc, &count_lbl, RECT::new(l.left_col.left + 14, l.left_col.top + 10, l.left_col.right - 14, l.left_col.top + 34), ctx.fonts.small, COL_MUTED, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    if ctx.mods.is_empty() {
-        draw_text(hdc, "No .dll mods installed yet — open MODS FOLDER to add one.", RECT::new(l.left_col.left + 14, l.left_col.top + 48, l.left_col.right - 14, l.left_col.top + 88), ctx.fonts.small, COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    }
-    for (i, item) in ctx.mods.iter().take(l.mod_rows.len()).enumerate() {
-        let row = l.mod_rows[i];
-        let pill = l.mod_pills[i];
-        rounded_rect(hdc, row, COL_PANEL, COL_BORDER, 10);
-        let (title, sub) = if item.name.to_ascii_lowercase().contains("gm_pro_menu") {
-            ("Game Master Pro Menu", "Menyoo-style menu · A-Z sorted cars & guns · 8 saved spots · Tab / F4")
-        } else if item.name.to_ascii_lowercase().contains("viper_trainer") {
-            ("VIper Stock Trainer", "Upstream default trainer — keep OFF while Pro Menu is active")
-        } else {
-            ("Custom VIper mod", "Custom VIper .dll mod · click to toggle")
-        };
-        draw_text(hdc, title, RECT::new(row.left + 12, row.top + 8, pill.left - 10, row.top + 32), ctx.fonts.body_bold, COL_WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        draw_text(hdc, sub, RECT::new(row.left + 12, row.top + 32, pill.left - 10, row.bottom - 8), ctx.fonts.small, COL_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        draw_pill(hdc, pill, if item.enabled { "ACTIVE" } else { "OFF" }, ctx.fonts.small_bold, if item.enabled { COL_EMERALD_BG } else { COL_PANEL }, if item.enabled { COL_EMERALD } else { COL_MUTED }, if item.enabled { COL_EMERALD } else { COL_BORDER });
-        hits.push((pill, Target::ViperToggleMod(i)));
+    let active_cnt = ctx.mods.iter().filter(|m| m.enabled).count();
+    let inst_lbl = format!("INSTALLED ({active_cnt}/{})", ctx.mods.len());
+    let mkt_lbl = format!("SUITE ({})", ctx.suite_mods.len());
+    draw_pill(hdc, l.subtab_installed, &inst_lbl, ctx.fonts.small_bold, if ctx.mods_sub == 0 { COL_CYAN_BG } else { COL_PANEL }, if ctx.mods_sub == 0 { COL_CYAN } else { COL_MUTED }, if ctx.mods_sub == 0 { COL_CYAN } else { COL_BORDER });
+    draw_pill(hdc, l.subtab_market, &mkt_lbl, ctx.fonts.small_bold, if ctx.mods_sub == 1 { COL_CYAN_BG } else { COL_PANEL }, if ctx.mods_sub == 1 { COL_CYAN } else { COL_MUTED }, if ctx.mods_sub == 1 { COL_CYAN } else { COL_BORDER });
+    hits.push((l.subtab_installed, Target::ModsSubTab(0)));
+    hits.push((l.subtab_market, Target::ModsSubTab(1)));
+    draw_button(hdc, l.page_prev, "◀", ctx.fonts.small_bold, ctx.hover == Target::SuitePagePrev, COL_CYAN, Target::SuitePagePrev, hits);
+    draw_button(hdc, l.page_next, "▶", ctx.fonts.small_bold, ctx.hover == Target::SuitePageNext, COL_CYAN, Target::SuitePageNext, hits);
+    draw_text(hdc, &format!("PAGE {} / {}  ·  WHEEL TO SCROLL", start / page_size + 1, pages), l.page_label, ctx.fonts.small, COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    if ctx.mods_sub == 0 {
+        if ctx.mods.is_empty() {
+            draw_text(hdc, "No .dll mods installed yet — switch to FIRST-PARTY SUITE or open MODS FOLDER.", RECT::new(l.left_col.left + 14, l.left_col.top + 80, l.left_col.right - 14, l.left_col.top + 118), ctx.fonts.small, COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+        for (page_i, item) in ctx.mods.iter().skip(start).take(page_size).enumerate() {
+            let i = start + page_i;
+            let row = l.mod_rows[page_i];
+            let pill = l.mod_pills[page_i];
+            let shield_r = l.mod_shield_pills[page_i];
+            let rem_r = l.mod_remove_pills[page_i];
+            let shield = ctx.mod_shields.get(i);
+            let is_bad = shield.is_some_and(|s| matches!(s.verdict, crate::gateshield::ShieldVerdict::BlockedSecurity | crate::gateshield::ShieldVerdict::BrokenAbi));
+            rounded_rect(hdc, row, COL_PANEL, if is_bad { COL_CORAL } else { COL_BORDER }, 10);
+            let (title, fallback_sub) = if item.name.to_ascii_lowercase().contains("gm_pro_menu") {
+                ("Game Master Pro Menu", "Menyoo-style menu · A-Z sorted guns & cars · 8 saved spots · Tab / F4")
+            } else if item.name.to_ascii_lowercase().contains("viper_trainer") {
+                ("VIper Stock Trainer", "Upstream default trainer — keep OFF while Pro Menu is active")
+            } else {
+                (item.name.as_str(), "VIper .dll mod · scanned by GateShield")
+            };
+            let sub_text = if is_bad { shield.map(|s| s.summary.as_str()).unwrap_or(fallback_sub) } else { fallback_sub };
+            let text_right = if is_bad { rem_r.left - 8 } else { shield_r.left - 8 };
+            draw_text(hdc, title, RECT::new(row.left + 12, row.top + 8, text_right, row.top + 30), ctx.fonts.body_bold, COL_WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_text(hdc, sub_text, RECT::new(row.left + 12, row.top + 31, text_right, row.bottom - 8), ctx.fonts.small, if is_bad { COL_CORAL } else { COL_MUTED }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            if let Some(sh) = shield {
+                let (sbg, sfg) = match sh.verdict {
+                    crate::gateshield::ShieldVerdict::VerifiedSafe => (COL_EMERALD_BG, COL_EMERALD),
+                    crate::gateshield::ShieldVerdict::Caution => (COL_AMBER_BG, COL_AMBER),
+                    crate::gateshield::ShieldVerdict::BlockedSecurity | crate::gateshield::ShieldVerdict::BrokenAbi => (COL_CORAL_BG, COL_CORAL),
+                };
+                draw_pill(hdc, shield_r, sh.badge, ctx.fonts.small_bold, sbg, sfg, sfg);
+                if is_bad {
+                    draw_pill(hdc, rem_r, "DEL", ctx.fonts.small_bold, COL_CORAL_BG, COL_CORAL, COL_CORAL);
+                    hits.push((rem_r, Target::GateShieldRemoveMod(i)));
+                }
+            }
+            draw_pill(hdc, pill, if item.enabled { "ACTIVE" } else { "OFF" }, ctx.fonts.small_bold, if item.enabled { COL_EMERALD_BG } else { COL_PANEL }, if item.enabled { COL_EMERALD } else { COL_MUTED }, if item.enabled { COL_EMERALD } else { COL_BORDER });
+            hits.push((pill, Target::ViperToggleMod(i)));
+        }
+    } else {
+        let game_dir_p = std::path::Path::new(&ctx.settings.game_dir);
+        for (page_i, module) in ctx.suite_mods.iter().skip(start).take(page_size).enumerate() {
+            let i = start + page_i;
+            let row = l.mod_rows[page_i];
+            let pill = l.mod_pills[page_i];
+            let shield_r = l.mod_shield_pills[page_i];
+            let (enabled, status) = crate::first_party::module_status(game_dir_p, module);
+            let blocked = status.is_blocked();
+            let missing = matches!(status, crate::first_party::GateStatus::NotInstalled);
+            rounded_rect(hdc, row, COL_PANEL, if blocked { COL_CORAL } else { COL_BORDER }, 10);
+            let title_line = format!("{}  ·  by {}", module.name, module.author);
+            draw_text(hdc, &title_line, RECT::new(row.left + 12, row.top + 8, shield_r.left - 8, row.top + 30), ctx.fonts.body_bold, COL_WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let sub_line = format!("{}  ·  {}", module.description, module.capabilities.join(" · "));
+            draw_text(hdc, &sub_line, RECT::new(row.left + 12, row.top + 31, shield_r.left - 8, row.bottom - 8), ctx.fonts.small, COL_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let (sbg, sfg) = match &status {
+                crate::first_party::GateStatus::NotInstalled => (COL_PANEL, COL_DIM),
+                crate::first_party::GateStatus::VerifiedSafe(_) => (COL_EMERALD_BG, COL_EMERALD),
+                crate::first_party::GateStatus::Caution(_) => (COL_AMBER_BG, COL_AMBER),
+                crate::first_party::GateStatus::Blocked(_) => (COL_CORAL_BG, COL_CORAL),
+            };
+            draw_pill(hdc, shield_r, status.badge(), ctx.fonts.small_bold, sbg, sfg, sfg);
+            let (lbl, bg, fg) = if blocked {
+                ("BLOCKED", COL_CORAL_BG, COL_CORAL)
+            } else if missing {
+                ("MISSING", COL_PANEL, COL_MUTED)
+            } else if enabled {
+                ("DISABLE", COL_EMERALD_BG, COL_EMERALD)
+            } else {
+                ("ENABLE", COL_CYAN_BG, COL_CYAN)
+            };
+            draw_pill(hdc, pill, lbl, ctx.fonts.small_bold, bg, fg, fg);
+            hits.push((pill, Target::SuiteToggle(i)));
+        }
+        let credit_y = l.left_col.bottom - 26;
+        let credit_lbl = if ctx.suite_status.is_empty() { crate::first_party::SUITE_CREDIT } else { ctx.suite_status };
+        draw_text(hdc, credit_lbl, RECT::new(l.left_col.left + 14, credit_y, l.left_col.right - 14, l.left_col.bottom - 6), ctx.fonts.small, COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
-    // RIGHT TOP — controller & mod safety rows.
-    rounded_rect(hdc, l.safety_card, COL_SIDEBAR, COL_BORDER, 12);
-    draw_text(hdc, "CONTROLLER & MOD SAFETY", RECT::new(l.safety_card.left + 12, l.safety_card.top + 8, l.cycle_btn.left - 8, l.safety_card.top + 36), ctx.fonts.small_bold, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_button(hdc, l.cycle_btn, "CYCLE COMBO", ctx.fonts.small, ctx.hover == Target::CyclePadMenuCombo, COL_CYAN, Target::CyclePadMenuCombo, hits);
-    let combo = match ctx.settings.pad_menu_combo { 0 => "View + R3", 1 => "LB + L3", _ => "Keyboard Only" };
-    let rows = [
-        (format!("Menu Toggle ({combo})"), ctx.settings.menu_combo, Target::MenuComboToggle),
-        ("Driving Boost & Flip (L3+B / R3+X)".into(), ctx.settings.drive_boost_combo, Target::DriveComboToggle),
-        ("Quick Car, Gun & Panic (R3 + D-Pad)".into(), ctx.settings.quick_preset_combo, Target::QuickComboToggle),
-        ("Auto-Backup Saves Before Mods".into(), ctx.settings.auto_backup_before_mods, Target::ToggleAutoBackupMods),
-    ];
-    for (i, (label, on, target)) in rows.iter().enumerate() {
-        let row = l.toggle_rows[i];
-        let pill = l.toggle_pills[i];
-        rounded_rect(hdc, row, COL_PANEL, COL_BORDER, 8);
-        draw_text(hdc, label, RECT::new(row.left + 10, row.top, pill.left - 8, row.bottom), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        draw_pill(hdc, pill, if *on { "ON" } else { "OFF" }, ctx.fonts.small_bold, if *on { COL_EMERALD_BG } else { COL_PANEL }, if *on { COL_EMERALD } else { COL_MUTED }, if *on { COL_EMERALD } else { COL_BORDER });
-        hits.push((row, *target));
-    }
-
-    // RIGHT BOTTOM — fixed-X 3-column guide table.
+    // RIGHT COLUMN — one clean card: 60% keyboard controls + safety + GateShield.
     rounded_rect(hdc, l.guide_card, COL_SIDEBAR, COL_BORDER, 12);
-    draw_text(hdc, "CONTROLS & QUICK GUIDE", RECT::new(l.guide_card.left + 12, l.guide_card.top + 8, l.guide_card.right - 12, l.guide_card.top + 36), ctx.fonts.small_bold, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    let headers = ["ACTION", "CONTROLLER", "60% KEYBOARD"];
-    for (i, h) in headers.iter().enumerate() {
-        draw_text(hdc, h, l.guide_cols[i], ctx.fonts.small_bold, COL_ORANGE, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    }
-    let table = [
-        ("Menu", if ctx.settings.pad_menu_combo == 0 { "View + R3" } else if ctx.settings.pad_menu_combo == 1 { "LB + L3" } else { "Keyboard" }, "Tab / F4"),
-        ("Navigate", "D-Pad / A / B", "Arrows / Enter / Backspace"),
-        ("Nitro Boost", "L3 + B", "Right Shift"),
-        ("Flip & Repair", "R3 + X", ","),
-        ("Fav Car / Gun", "R3 + D-Up / D-Right", "- / 0"),
-        ("Panic Fix", "R3 + D-Down", "9"),
+    draw_text(hdc, "60% KEYBOARD CONTROLS & SAFETY", RECT::new(l.guide_card.left + 12, l.guide_card.top + 8, l.guide_card.right - 12, l.guide_card.top + 36), ctx.fonts.small_bold, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let keys = [
+        ("Tab", "Open / Close"),
+        ("W / S", "Up / Down"),
+        ("A / D", "Page"),
+        ("Enter", "Select"),
+        ("Backspace", "Back"),
+        ("F", "Star / Unstar Favorite"),
+        ("Shift", "Nitro"),
+        (",", "Flip / Repair"),
+        ("-", "Fav Car"),
+        ("0", "Fav Gun"),
+        ("9", "Panic Fix"),
     ];
-    for (i, (a, b, c)) in table.iter().enumerate() {
+    for (i, (key, action)) in keys.iter().enumerate() {
         let row = l.guide_rows[i];
         if i % 2 == 0 {
             rounded_rect(hdc, row, COL_PANEL, COL_PANEL, 4);
         }
-        draw_text(hdc, a, RECT::new(l.guide_cols[0].left, row.top, l.guide_cols[0].right, row.bottom), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        draw_text(hdc, b, RECT::new(l.guide_cols[1].left, row.top, l.guide_cols[1].right, row.bottom), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        draw_text(hdc, c, RECT::new(l.guide_cols[2].left, row.top, l.guide_cols[2].right, row.bottom), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_text(hdc, action, RECT::new(row.left + 8, row.top, l.guide_keys[i].left - 8, row.bottom), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_text(hdc, key, l.guide_keys[i], ctx.fonts.small_bold, COL_PINK, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
+    rounded_rect(hdc, l.backup_row, COL_PANEL, COL_BORDER, 8);
+    draw_text(hdc, "Auto-Backup Saves Before Mods", RECT::new(l.backup_row.left + 10, l.backup_row.top, l.backup_pill.left - 8, l.backup_row.bottom), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    let backup_on = ctx.settings.auto_backup_before_mods;
+    draw_pill(hdc, l.backup_pill, if backup_on { "ON" } else { "OFF" }, ctx.fonts.small_bold, if backup_on { COL_EMERALD_BG } else { COL_PANEL }, if backup_on { COL_EMERALD } else { COL_MUTED }, if backup_on { COL_EMERALD } else { COL_BORDER });
+    hits.push((l.backup_row, Target::ToggleAutoBackupMods));
+    rounded_rect(hdc, l.shield_row, COL_PANEL, COL_BORDER, 8);
+    let blocked = ctx.mod_shields.iter().any(|s| matches!(s.verdict, crate::gateshield::ShieldVerdict::BlockedSecurity | crate::gateshield::ShieldVerdict::BrokenAbi));
+    draw_button(hdc, l.shield_rescan, "RESCAN", ctx.fonts.small_bold, ctx.hover == Target::GateShieldRescan, COL_CYAN, Target::GateShieldRescan, hits);
+    let summary = crate::gateshield::summary_line(ctx.mod_shields);
+    draw_text(hdc, &summary, RECT::new(l.shield_rescan.right + 8, l.shield_row.top, l.shield_pill.left - 8, l.shield_row.bottom), ctx.fonts.small, if blocked { COL_CORAL } else { COL_TEXT }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    draw_pill(hdc, l.shield_pill, if blocked { "REVIEW" } else { "PROTECTED" }, ctx.fonts.small_bold, if blocked { COL_CORAL_BG } else { COL_EMERALD_BG }, if blocked { COL_CORAL } else { COL_EMERALD }, if blocked { COL_CORAL } else { COL_EMERALD });
     draw_text(hdc, "Edit mods\\gm_pro_menu.toml for favorites & spawn prefs.", l.footer_tip, ctx.fonts.small, COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
@@ -1252,7 +1345,7 @@ unsafe fn draw_shortcuts_overlay(hdc: HDC, w: c_int, h: c_int, ctx: &RenderConte
     let rows = [
         ("F1 (In-Game)", "Open DLSS / 2x-6x Frame Gen / FPS Cap menu (Arrow keys + Enter)"),
         ("F3 (In-Game)", "Toggle live FPS, Frame Gen output, draw calls, RAM & VRAM overlay"),
-        ("F9 (Global)", "Toggle GameMaster6 click-through HUD overlay"),
+        ("F9 (Global)", "Toggle Game Master click-through HUD overlay"),
         ("Alt + Enter", "Toggle fullscreen / windowed"),
         ("Win + P", "Switch to PC Screen Only (frees multi-monitor VRAM overhead)"),
         ("Keyboard -> Pad", "WASD: Move | Enter: A | Esc: B | Shift: Sprint | Space: Jump"),
@@ -1267,10 +1360,142 @@ unsafe fn draw_shortcuts_overlay(hdc: HDC, w: c_int, h: c_int, ctx: &RenderConte
     }
 }
 
-unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT, Target)>) {
-    let hero_r = RECT::new(r.left, r.top + 10, r.right, r.top + 178);
+/// The seven PLAY-tab quick controls. Paint and hit testing both iterate
+/// `PlayLayout::controls`, so the click rects are literally the painted rects.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlayControl {
+    Runner,
+    Dlss,
+    FrameGen,
+    Resolution,
+    FpsCap,
+    Mods,
+    GameKbm,
+    MapReticleFix,
+}
 
-    // ── Hero ────────────────────────────────────────────────────────────────
+impl PlayControl {
+    pub fn target(self) -> Target {
+        match self {
+            PlayControl::Runner => Target::CycleHomeRunner,
+            PlayControl::Dlss => Target::CycleDlssMode,
+            PlayControl::FrameGen => Target::CycleFrameGenQuick,
+            PlayControl::Resolution => Target::TogglePlayResolution,
+            PlayControl::FpsCap => Target::CycleFramePacer,
+            PlayControl::Mods => Target::ToggleViper,
+            PlayControl::GameKbm => Target::ToggleGameKbm,
+            PlayControl::MapReticleFix => Target::ToggleMapReticleFix,
+        }
+    }
+}
+
+/// Slim non-modal recovery strip height; painted and hit-tested from the SAME rects.
+pub const RECOVERY_BAND_H: c_int = 46;
+
+#[derive(Clone, Copy)]
+pub struct RecoveryLayout {
+    pub banner: RECT,
+    pub button: RECT,
+    pub dismiss: RECT,
+}
+
+/// Shared hit rects for the crash auto-recovery banner. Paint pushes these
+/// exact rects into `hits`, so a click always matches the painted button.
+pub fn compute_recovery_layout(band: RECT) -> RecoveryLayout {
+    let bh = band.height();
+    let dismiss = RECT::new(band.right - 38, band.top + (bh - 26) / 2, band.right - 10, band.top + (bh - 26) / 2 + 26);
+    let button = RECT::new(dismiss.left - 292, band.top + (bh - 30) / 2, dismiss.left - 10, band.top + (bh - 30) / 2 + 30);
+    RecoveryLayout { banner: band, button, dismiss }
+}
+
+#[derive(Clone)]
+pub struct PlayLayout {
+    pub hero: RECT,
+    pub banner: RECT,
+    pub recovery_band: RECT,
+    pub strip: RECT,
+    pub strip_label: RECT,
+    pub controls: [(RECT, PlayControl); 8],
+    pub hint: RECT,
+    pub actions: RECT,
+    pub launch: RECT,
+    pub cache: RECT,
+    pub alert: RECT,
+    pub left_card: RECT,
+    pub right_card: RECT,
+}
+
+/// Pure geometry for the decluttered PLAY tab. `alert_h` is 0 when there is no
+/// crash / onboarding / auto-doctor card; the two bottom cards always follow.
+pub fn compute_play_layout(r: RECT, non_nvidia: bool, alert_h: i32, recovery: bool) -> PlayLayout {
+    let hero = RECT::new(r.left, r.top + 10, r.right, r.top + 188);
+    let banner_shift = if non_nvidia { NON_NVIDIA_BANNER_H + 8 } else { 0 };
+    let banner = RECT::new(r.left, hero.bottom + 8, r.right, hero.bottom + 8 + NON_NVIDIA_BANNER_H);
+
+    let strip = RECT::new(r.left, hero.bottom + 14 + banner_shift, r.right, hero.bottom + 144 + banner_shift);
+    let strip_label = RECT::new(strip.left + 12, strip.top + 4, strip.right - 12, strip.top + 24);
+    let gap = 8;
+    let top_w = (strip.width() - 24 - gap * 3) / 4;
+    let bot_w = top_w;
+    let y1 = strip.top + 26;
+    let y2 = strip.top + 70;
+    let x = |i: i32, w: i32| strip.left + 12 + i * (w + gap);
+    let controls = [
+        (RECT::new(x(0, top_w), y1, x(0, top_w) + top_w, y1 + 38), PlayControl::Runner),
+        (RECT::new(x(1, top_w), y1, x(1, top_w) + top_w, y1 + 38), PlayControl::Dlss),
+        (RECT::new(x(2, top_w), y1, x(2, top_w) + top_w, y1 + 38), PlayControl::FrameGen),
+        (RECT::new(x(3, top_w), y1, x(3, top_w) + top_w, y1 + 38), PlayControl::Resolution),
+        (RECT::new(x(0, bot_w), y2, x(0, bot_w) + bot_w, y2 + 34), PlayControl::FpsCap),
+        (RECT::new(x(1, bot_w), y2, x(1, bot_w) + bot_w, y2 + 34), PlayControl::Mods),
+        (RECT::new(x(2, bot_w), y2, x(2, bot_w) + bot_w, y2 + 34), PlayControl::GameKbm),
+        (RECT::new(x(3, bot_w), y2, x(3, bot_w) + bot_w, y2 + 34), PlayControl::MapReticleFix),
+    ];
+    let hint = RECT::new(strip.left + 12, strip.top + 106, strip.right - 12, strip.top + 128);
+
+    let actions = RECT::new(r.left, strip.bottom + 14, r.right, strip.bottom + 92);
+    let cache_w = 212;
+    let cache = RECT::new(actions.right - cache_w, actions.top, actions.right, actions.bottom);
+    let launch = RECT::new(actions.left, actions.top, cache.left - gap, actions.bottom);
+
+    let recovery_band = if recovery {
+        RECT::new(r.left, actions.bottom + 10, r.right, actions.bottom + 10 + RECOVERY_BAND_H)
+    } else {
+        RECT::new(r.left, actions.bottom, r.left, actions.bottom)
+    };
+    let recovery_shift = if recovery { RECOVERY_BAND_H + 10 } else { 0 };
+    // Keep at least 140px for the two bottom cards, even in a small window.
+    let room = (r.bottom - actions.bottom - 152 - recovery_shift).max(0);
+    let ah = if alert_h > 0 { alert_h.min(room) } else { 0 };
+    let alert = if ah > 0 {
+        RECT::new(r.left, actions.bottom + 12 + recovery_shift, r.right, actions.bottom + 12 + recovery_shift + ah)
+    } else {
+        RECT::new(r.left, actions.bottom, r.left, actions.bottom)
+    };
+    let cards_top = if ah > 0 { alert.bottom + 12 } else { actions.bottom + 14 + recovery_shift };
+    let card_w = (r.width() - gap) / 2;
+    let left_card = RECT::new(r.left, cards_top, r.left + card_w, r.bottom - 2);
+    let right_card = RECT::new(left_card.right + gap, cards_top, r.right, r.bottom - 2);
+
+    PlayLayout { hero, banner, recovery_band, strip, strip_label, controls, hint, actions, launch, cache, alert, left_card, right_card }
+}
+
+unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT, Target)>) {
+    let non_nvidia = !ctx.sys.gpu_arch.is_nvidia()
+        && !matches!(ctx.sys.gpu_arch, crate::diagnostics::GpuArch::Unknown);
+    let needs_refresh = ctx.settings.cache_needs_refresh(ctx.audit.shader_cache_ready);
+    let setup_needed = ctx.settings.exe.trim().is_empty()
+        || !std::path::Path::new(&ctx.settings.exe).is_file()
+        || !ctx.settings.resolved_runner().is_file()
+        || (ctx.sys.gpu_arch.is_nvidia()
+            && !crate::runners::has_dlss_dlls_beside(&ctx.settings.resolved_runner()))
+        || !ctx.audit.shader_cache_ready;
+    let doctor = ctx.auto_doctor.filter(|d| d.recommended_fix.is_some());
+    let has_alert = ctx.last_crash.is_some() || setup_needed || doctor.is_some();
+    let recovery = ctx.recovery.filter(|_| ctx.session.is_none());
+    let l = compute_play_layout(r, non_nvidia, if has_alert { 96 } else { 0 }, recovery.is_some());
+
+    // ── Hero (EDITION VI neon palette / logo / wordmark are untouched) ───────────
+    let hero_r = l.hero;
     rounded_rect(hdc, hero_r, COL_PANEL, COL_BORDER, 18);
     let inner = RECT::new(hero_r.left + 2, hero_r.top + 2, hero_r.right - 2, hero_r.bottom - 2);
     let pal = theme_palette(&ctx.settings.theme);
@@ -1292,7 +1517,7 @@ unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
         ctx.settings.active_runner_kind().badge()
     };
     let gpu_eyebrow = if ctx.sys.gpu_name.is_empty() {
-        format!("DETECTING GPU  ·  {}  ·  v1.9.2", active_tag)
+        format!("DETECTING GPU  ·  {}  ·  v{APP_VERSION}", active_tag)
     } else if ctx.sys.vram_gb > 0.5 {
         format!(
             "{}  ·  {:.0} GB VRAM  ·  {}",
@@ -1303,337 +1528,66 @@ unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
     } else {
         format!("{}  ·  {}", ctx.sys.gpu_name.to_ascii_uppercase(), active_tag)
     };
-    draw_text(
-        hdc,
-        &gpu_eyebrow,
-        RECT::new(tx, hero_r.top + 12, tx + tw, hero_r.top + 34),
-        ctx.fonts.small_bold,
-        COL_CYAN,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
+    draw_text(hdc, &gpu_eyebrow, RECT::new(tx, hero_r.top + 12, tx + tw, hero_r.top + 34), ctx.fonts.small_bold, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     // Generous rects (70px) give Oswald's descenders room so neither line clips.
-    draw_text(
-        hdc,
-        "GAME MASTER",
-        RECT::new(tx + 2, hero_r.top + 38, tx + tw + 4, hero_r.top + 108),
-        ctx.fonts.hero,
-        rgb(16, 6, 28),
-        DT_LEFT | DT_SINGLELINE,
-    );
-    draw_text(
-        hdc,
-        "GAME MASTER",
-        RECT::new(tx - 1, hero_r.top + 36, tx + tw, hero_r.top + 106),
-        ctx.fonts.hero,
-        COL_WHITE,
-        DT_LEFT | DT_SINGLELINE,
-    );
-    draw_text(
-        hdc,
-        "EDITION VI",
-        RECT::new(tx + 2, hero_r.top + 98, tx + tw + 4, hero_r.top + 168),
-        ctx.fonts.hero,
-        rgb(16, 6, 28),
-        DT_LEFT | DT_SINGLELINE,
-    );
-    draw_text(
-        hdc,
-        "EDITION VI",
-        RECT::new(tx - 1, hero_r.top + 96, tx + tw, hero_r.top + 166),
-        ctx.fonts.hero,
-        COL_PINK,
-        DT_LEFT | DT_SINGLELINE,
-    );
+    draw_text(hdc, "GAME MASTER 6", RECT::new(tx + 2, hero_r.top + 38, tx + tw + 4, hero_r.top + 108), ctx.fonts.hero, rgb(16, 6, 28), DT_LEFT | DT_SINGLELINE);
+    draw_text(hdc, "GAME MASTER 6", RECT::new(tx - 1, hero_r.top + 36, tx + tw, hero_r.top + 106), ctx.fonts.hero, COL_WHITE, DT_LEFT | DT_SINGLELINE);
+    draw_text(hdc, "EDITION VI", RECT::new(tx + 2, hero_r.top + 98, tx + tw + 4, hero_r.top + 168), ctx.fonts.hero, rgb(16, 6, 28), DT_LEFT | DT_SINGLELINE);
+    draw_text(hdc, "EDITION VI", RECT::new(tx - 1, hero_r.top + 96, tx + tw, hero_r.top + 166), ctx.fonts.hero, COL_PINK, DT_LEFT | DT_SINGLELINE);
 
-    // ── Live Hardware & Readiness Telemetry Strip ───────────────────────────
-    let strip_y = hero_r.bottom + 14;
-    let strip_h = 46;
-    let s_gap = 14;
-    let s_w = (r.width() - s_gap * 2) / 3;
-
-    // 1. Input readiness card
-    let pad_r = RECT::new(r.left, strip_y, r.left + s_w, strip_y + strip_h);
-    let pad_ok = ctx.sys.xinput_pads > 0;
-    rounded_rect(hdc, pad_r, if pad_ok { COL_EMERALD_BG } else { COL_PANEL }, if pad_ok { COL_EMERALD } else { COL_BORDER }, 12);
-    let pad_lbl = if pad_ok {
-        format!(
-            "●  PAD #{} CONNECTED",
-            ctx.sys.xinput_pad_details.iter().position(|p| p.connected).map(|i| i + 1).unwrap_or(1)
-        )
-    } else {
-        "○  NO CONTROLLER DETECTED".to_string()
-    };
-    draw_text(hdc, &pad_lbl, RECT::new(pad_r.left + 12, pad_r.top + 6, pad_r.right - 12, pad_r.top + 26), ctx.fonts.small_bold, if pad_ok { COL_EMERALD } else { COL_MUTED }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_text(hdc, &format!("Console: {} · {}C CPU", ctx.settings.console_model.to_ascii_uppercase(), ctx.sys.cpu_cores), RECT::new(pad_r.left + 12, pad_r.top + 24, pad_r.right - 12, pad_r.bottom - 4), ctx.fonts.small, COL_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    // 2. Shader cache readiness card
-    let cache_r = RECT::new(r.left + s_w + s_gap, strip_y, r.left + s_w * 2 + s_gap, strip_y + strip_h);
-    let needs_refresh = ctx.settings.cache_needs_refresh(ctx.audit.shader_cache_ready);
-    rounded_rect(hdc, cache_r, if needs_refresh { COL_AMBER_BG } else { COL_EMERALD_BG }, if needs_refresh { COL_AMBER } else { COL_EMERALD }, 12);
-    let cache_lbl = if !ctx.audit.shader_cache_ready {
-        "○  SHADER CACHE: NEEDS PREPARE".to_string()
-    } else if needs_refresh {
-        "●  SHADER CACHE: NEEDS REFRESH".to_string()
-    } else {
-        "●  SHADER CACHE: READY".to_string()
-    };
-    draw_text(hdc, &cache_lbl, RECT::new(cache_r.left + 12, cache_r.top + 6, cache_r.right - 12, cache_r.top + 26), ctx.fonts.small_bold, if needs_refresh { COL_AMBER } else { COL_EMERALD }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    let cache_sub = if ctx.shader_census.total > 0 {
-        format!("{}/{} shaders · {}", ctx.shader_census.translated, ctx.shader_census.total, ctx.audit.shader_cache_label)
-    } else {
-        ctx.audit.shader_cache_label.clone()
-    };
-    draw_text(hdc, &cache_sub, RECT::new(cache_r.left + 12, cache_r.top + 24, cache_r.right - 12, cache_r.bottom - 4), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    // 3. Live Memory, Commit & Display card with utilization bar
-    let mem_r = RECT::new(r.left + (s_w + s_gap) * 2, strip_y, r.right, strip_y + strip_h);
-    let commit_ok = ctx.sys.commit_healthy() && !ctx.sys.pagefile_pending_reboot;
-    rounded_rect(hdc, mem_r, if commit_ok { COL_PANEL } else { COL_AMBER_BG }, if commit_ok { COL_BORDER } else { COL_AMBER }, 12);
-    let mem_lbl = format!(
-        "MEMORY FREE · {:.1} GB RAM · {:.1} GB Commit",
-        ctx.sys.avail_ram_gb, ctx.sys.avail_commit_gb
-    );
-    draw_text(hdc, &mem_lbl, RECT::new(mem_r.left + 12, mem_r.top + 5, mem_r.right - 12, mem_r.top + 25), ctx.fonts.small_bold, if commit_ok { COL_WHITE } else { COL_AMBER }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    let commit_pct = if ctx.sys.total_commit_gb > 0.1 {
-        (((ctx.sys.total_commit_gb - ctx.sys.avail_commit_gb) / ctx.sys.total_commit_gb) * 100.0).clamp(2.0, 100.0) as u32
-    } else {
-        0
-    };
-    let bar_col = if commit_pct >= 88 { COL_CORAL } else if commit_pct >= 72 { COL_AMBER } else { COL_CYAN };
-    draw_progress_bar(hdc, RECT::new(mem_r.left + 12, mem_r.bottom - 13, mem_r.right - 12, mem_r.bottom - 6), commit_pct, bar_col);
-
-    // ── Three Clean Selectors: Runner Profile, Display, Performance Preset ──
-    let non_nvidia = !ctx.sys.gpu_arch.is_nvidia()
-        && !matches!(ctx.sys.gpu_arch, crate::diagnostics::GpuArch::Unknown);
-    let banner_shift = if non_nvidia { NON_NVIDIA_BANNER_H + 8 } else { 0 };
-    let ctl_y = strip_y + strip_h + 16 + banner_shift;
-    let ctl_h = 136;
-    let col_gap = 16;
-    let col_w = (r.width() - col_gap * 2) / 3;
-
-    // 1. Primary Runner + DLSS / FG Quick-Cycle Pills
-    let run_r = RECT::new(r.left, ctl_y, r.left + col_w, ctl_y + ctl_h);
-    rounded_rect(hdc, run_r, COL_PANEL, COL_BORDER, 14);
-    let has_dlss = crate::runners::has_dlss_dlls_beside(&ctx.settings.resolved_runner());
-    let rp_hdr = if has_dlss { "PRIMARY RUNNER · DLSS + FG" } else { "PRIMARY RUNNER" };
-    draw_text(hdc, rp_hdr, RECT::new(run_r.left + 16, run_r.top + 12, run_r.right - 16, run_r.top + 32), ctx.fonts.small_bold, if has_dlss { COL_EMERALD } else { COL_CYAN }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    let r_name = ctx.settings.resolved_runner().parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "victory".into());
-    let cyc_r = RECT::new(run_r.left + 16, run_r.top + 38, run_r.right - 16, run_r.top + 78);
-    draw_button(hdc, cyc_r, &format!("{} ({} found)", r_name, ctx.runners.len().max(1)), ctx.fonts.body_bold, ctx.hover == Target::CycleHomeRunner, COL_CYAN, Target::CycleHomeRunner, hits);
-    if has_dlss {
-        let half_w = (run_r.width() - 40) / 2;
-        let dlss_r = RECT::new(run_r.left + 16, run_r.top + 86, run_r.left + 16 + half_w, run_r.bottom - 14);
-        let fg_r = RECT::new(dlss_r.right + 8, run_r.top + 86, run_r.right - 16, run_r.bottom - 14);
-        let dlss_col = if ctx.settings.dlss_mode == "off" { COL_MUTED } else { COL_EMERALD };
-        let fg_col = if ctx.settings.framegen_x == 0 || ctx.settings.dlss_mode == "off" { COL_MUTED } else { COL_CYAN };
-        draw_button(hdc, dlss_r, ctx.settings.dlss_mode_label(), ctx.fonts.small_bold, ctx.hover == Target::CycleDlssMode, dlss_col, Target::CycleDlssMode, hits);
-        draw_button(hdc, fg_r, &ctx.settings.framegen_label(), ctx.fonts.small_bold, ctx.hover == Target::CycleFrameGen, fg_col, Target::CycleFrameGen, hits);
-    } else {
-        let imp_r = RECT::new(run_r.left + 16, run_r.top + 86, run_r.right - 16, run_r.bottom - 14);
-        draw_button(hdc, imp_r, "MANAGE IN RUNNERS TAB...", ctx.fonts.small_bold, ctx.hover == Target::Nav(2), COL_ORANGE, Target::Nav(2), hits);
-    }
-
-    // 2. Display (Resolution + Borderless/Windowed)
-    let disp_r = RECT::new(r.left + col_w + col_gap, ctl_y, r.left + col_w * 2 + col_gap, ctl_y + ctl_h);
-    rounded_rect(hdc, disp_r, COL_PANEL, COL_BORDER, 14);
-    draw_text(hdc, "DISPLAY", RECT::new(disp_r.left + 16, disp_r.top + 12, disp_r.right - 16, disp_r.top + 32), ctx.fonts.small_bold, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    let res_btn = RECT::new(disp_r.left + 16, disp_r.top + 38, disp_r.right - 16, disp_r.top + 78);
-    let res_lbl = if crate::runners::is_streamline_runner(&ctx.settings.resolved_runner())
-        && ctx.settings.console_model.eq_ignore_ascii_case("series-x")
-    {
-        "2560 x 1440 (1440p Native)"
-    } else {
-        ctx.settings.display_mode_label()
-    };
-    draw_button(hdc, res_btn, res_lbl, ctx.fonts.body_bold, ctx.hover == Target::CycleDisplayMode, COL_CYAN, Target::CycleDisplayMode, hits);
-    let win_btn = RECT::new(disp_r.left + 16, disp_r.top + 86, disp_r.right - 16, disp_r.bottom - 14);
-    let win_lbl = if ctx.settings.borderless { "Borderless Fullscreen" } else { "Windowed" };
-    draw_button(hdc, win_btn, win_lbl, ctx.fonts.small_bold, ctx.hover == Target::ToggleBorderless, COL_EMERALD, Target::ToggleBorderless, hits);
-
-    // Non-NVIDIA friendly warning banner (y shifts cards below it; zero overlap)
     if non_nvidia {
-        let wy = strip_y + strip_h + 8;
-        let wr = RECT::new(r.left, wy, r.right, wy + NON_NVIDIA_BANNER_H);
-        rounded_rect(hdc, wr, COL_AMBER_BG, COL_AMBER, 10);
-        draw_text(hdc, crate::presets::NvidiaGen::non_nvidia_warning(), RECT::new(wr.left + 14, wr.top, wr.right - 14, wr.bottom), ctx.fonts.small_bold, COL_AMBER, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        rounded_rect(hdc, l.banner, COL_AMBER_BG, COL_AMBER, 10);
+        draw_text(hdc, crate::presets::NvidiaGen::non_nvidia_warning(), RECT::new(l.banner.left + 14, l.banner.top, l.banner.right - 14, l.banner.bottom), ctx.fonts.small_bold, COL_AMBER, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
-    // 3. Hardware-Adaptive Preset (LOW | BALANCED | HIGH + live tier / CUSTOM badge + summary)
-    let preset_r = RECT::new(r.left + (col_w + col_gap) * 2, ctl_y, r.right, ctl_y + ctl_h);
-    rounded_rect(hdc, preset_r, COL_PANEL, COL_BORDER, 14);
-    fill_gradient(hdc, RECT::new(preset_r.left + 14, preset_r.top + 1, preset_r.right - 14, preset_r.top + 3), COL_PINK, COL_CYAN, false);
-    let hw_tier = crate::presets::HardwareTier::from_vram_gb(ctx.sys.vram_gb);
-    let active_preset = crate::presets::detect_active_preset(ctx.settings, ctx.sys);
-    let preset_hdr = if active_preset == crate::presets::PresetKind::Custom {
-        format!("PRESET · {} (CUSTOM)", hw_tier.label())
-    } else {
-        format!("PRESET · {}", hw_tier.label())
-    };
-    let con_r = RECT::new(preset_r.right - 102, preset_r.top + 10, preset_r.right - 14, preset_r.top + 32);
-    let con_lbl = if ctx.settings.is_series_s() { "SERIES-S" } else { "SERIES-X" };
-    let con_col = if ctx.settings.is_series_s() { COL_CYAN } else { COL_PINK };
-    draw_button(hdc, con_r, con_lbl, ctx.fonts.small_bold, ctx.hover == Target::ToggleConsoleQuick, con_col, Target::ToggleConsoleQuick, hits);
-    draw_text(hdc, &preset_hdr, RECT::new(preset_r.left + 16, preset_r.top + 12, con_r.left - 8, preset_r.top + 32), ctx.fonts.small_bold, COL_PINK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    let p_gap = 6;
-    let p_w = (preset_r.width() - 32 - p_gap * 3) / 4;
-    let auto_active = active_preset == crate::presets::PresetKind::Auto;
-    // AUTO first
-    {
-        let pr = RECT::new(preset_r.left + 16, preset_r.top + 38, preset_r.left + 16 + p_w, preset_r.top + 88);
-        let hov = ctx.hover == Target::ApplyPresetAuto;
-        let bg = if auto_active { COL_CYAN_BG } else if hov { COL_PANEL_HOVER } else { COL_SIDEBAR };
-        let bd = if auto_active { COL_PINK } else if hov { COL_BORDER_HI } else { COL_BORDER };
-        rounded_rect(hdc, pr, bg, bd, 10);
-        draw_text(hdc, "AUTO", pr, ctx.fonts.small_bold, if auto_active { COL_PINK } else { COL_TEXT }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        hits.push((pr, Target::ApplyPresetAuto));
-    }
-    let presets = [
-        ("LOW", 2usize, COL_EMERALD, active_preset == crate::presets::PresetKind::Low),
-        ("BALANCED", 1usize, COL_CYAN, active_preset == crate::presets::PresetKind::Balanced),
-        ("HIGH", 0usize, COL_PINK, active_preset == crate::presets::PresetKind::High),
+    // ── One Quick Config Strip (the only controls on PLAY) ───────────────────
+    rounded_rect(hdc, l.strip, COL_PANEL, COL_BORDER, 14);
+    let quick_title = format!(
+        "QUICK CONFIG · {}",
+        crate::presets::detect_active_preset(ctx.settings, ctx.sys).label()
+    );
+    draw_text(hdc, &quick_title, l.strip_label, ctx.fonts.small_bold, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    let r_name = ctx.settings.resolved_runner().parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "victory".into());
+    let dlss_active = ctx.settings.dlss_mode.trim().to_ascii_lowercase() != "off";
+    let res_lbl = if ctx.settings.display_mode.trim() == "1920x1080" { "1080p" } else { "1440p" };
+    let (fps, _us) = crate::launcher::frame_pacer_env(ctx.settings.frame_pacer);
+    let fps_lbl = if fps == 1000 { "FPS: UNCAPPED".to_string() } else { format!("FPS: {fps} CAP") };
+    let reticle_supported = crate::runners::is_viper_aware_runner(&ctx.settings.resolved_runner())
+        || (ctx.settings.viper_mods && ctx.settings.active_runner_kind().is_victory_family()
+            && crate::runners::viper_aware_runner_path().is_file());
+    let labels = [
+        format!("RUNNER · {r_name}"),
+        ctx.settings.dlss_mode_label().to_string(),
+        ctx.settings.framegen_label(),
+        format!("RES: {res_lbl}"),
+        fps_lbl,
+        format!("MODS: {}", if ctx.settings.viper_mods { "ON" } else { "OFF" }),
+        format!("GAME KBM: {}", if ctx.settings.game_kbm { "ON" } else { "OFF" }),
+        if !reticle_supported { "MAP FIX: N/A" } else if ctx.settings.map_reticle_fix {
+            "MAP FIX: ON"
+        } else { "MAP FIX: OFF" }.into(),
     ];
-    for (i, (lbl, idx, col, active)) in presets.iter().enumerate() {
-        let px = preset_r.left + 16 + (i as i32 + 1) * (p_w + p_gap);
-        let pr = RECT::new(px, preset_r.top + 38, px + p_w, preset_r.top + 88);
-        let hov = ctx.hover == Target::ApplyPreset(*idx);
-        let bg = if *active { COL_CYAN_BG } else if hov { COL_PANEL_HOVER } else { COL_SIDEBAR };
-        let bd = if *active { *col } else if hov { COL_BORDER_HI } else { COL_BORDER };
-        rounded_rect(hdc, pr, bg, bd, 10);
-        draw_text(hdc, lbl, pr, ctx.fonts.small_bold, if *active { *col } else { COL_TEXT }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        hits.push((pr, Target::ApplyPreset(*idx)));
-    }
-    let preset_meta = format!(
-        "{} · {}% tex room · {} MB min buf",
-        ctx.settings.console_model,
-        if ctx.settings.texture_room_percent.trim().is_empty() { "90" } else { ctx.settings.texture_room_percent.trim() },
-        if ctx.settings.card_buffers_min_mb.trim().is_empty() { "auto" } else { ctx.settings.card_buffers_min_mb.trim() }
-    );
-    draw_text(hdc, &preset_meta, RECT::new(preset_r.left + 16, preset_r.top + 96, preset_r.right - 16, preset_r.bottom - 10), ctx.fonts.small, COL_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-    // ── Primary actions: Prepare Cache (~35%) | Launch Title (~65%) ────────
-    let gap = 16;
-    // Compact VIper quick toggle sits directly above the primary LAUNCH/PREPARE actions.
-    let vp_row_y = ctl_y + ctl_h + 2;
-    let vp_row_h = 28;
-    let vp_on = ctx.settings.viper_mods;
-    let vp_lbl = if vp_on { "MODS (VIper): ON" } else { "MODS (VIper): OFF" };
-    let vp_bg = if vp_on { COL_EMERALD_BG } else { COL_PANEL_ALT };
-    let vp_fg = if vp_on { COL_EMERALD } else { COL_MUTED };
-    let vp_bd = if vp_on { COL_EMERALD } else { COL_BORDER };
-    let vp_r = RECT::new(r.left, vp_row_y, r.left + 196, vp_row_y + vp_row_h);
-    rounded_rect(
-        hdc,
-        vp_r,
-        vp_bg,
-        if ctx.hover == Target::ToggleViper { COL_BORDER_HI } else { vp_bd },
-        12,
-    );
-    draw_text(
-        hdc,
-        vp_lbl,
-        RECT::new(vp_r.left + 10, vp_r.top + 2, vp_r.right - 10, vp_r.bottom - 2),
-        ctx.fonts.small_bold,
-        vp_fg,
-        DT_END_ELLIPSIS | DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-    );
-    hits.push((vp_r, Target::ToggleViper));
-
-    // GAME KBM: OFF keeps mouse out of the title and stops WASD merging into pad 0,
-    // so the gamepad plays while keyboard/mouse drive the VIper menu.
-    let kb_on = ctx.settings.game_kbm;
-    let kb_lbl = if kb_on { "GAME KBM: ON" } else { "GAME KBM: OFF (Menu Only)" };
-    let kb_r = RECT::new(vp_r.right + 10, vp_row_y, vp_r.right + 224, vp_row_y + vp_row_h);
-    rounded_rect(
-        hdc,
-        kb_r,
-        if kb_on { COL_PANEL_ALT } else { COL_EMERALD_BG },
-        if ctx.hover == Target::ToggleGameKbm { COL_BORDER_HI } else if kb_on { COL_BORDER } else { COL_EMERALD },
-        12,
-    );
-    draw_text(
-        hdc,
-        kb_lbl,
-        RECT::new(kb_r.left + 10, kb_r.top + 2, kb_r.right - 10, kb_r.bottom - 2),
-        ctx.fonts.small_bold,
-        if kb_on { COL_MUTED } else { COL_EMERALD },
-        DT_END_ELLIPSIS | DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-    );
-    hits.push((kb_r, Target::ToggleGameKbm));
-
-    let vp_badge = if crate::viper::is_installed() {
-        let ver = crate::viper::installed_version();
-        let v = if ver.is_empty() { "?".to_string() } else { ver };
-        format!(
-            "VIper v{} \u{00B7} {} mods",
-            v,
-            crate::viper::active_mod_count(std::path::Path::new(&ctx.settings.game_dir))
-        )
-    } else {
-        "VIper: not installed".to_string()
-    };
-    draw_text(
-        hdc,
-        &vp_badge,
-        RECT::new(kb_r.right + 12, vp_row_y, r.right, vp_row_y + vp_row_h),
-        ctx.fonts.small,
-        COL_MUTED,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-
-    let actions_y = vp_row_y + vp_row_h + 8;
-    let actions_h = 74;
-    let prep_w = ((r.width() - gap) * 35) / 100;
-
-    let prep_r = RECT::new(r.left, actions_y, r.left + prep_w, actions_y + actions_h);
-    let prep_prog = ctx
-        .session
-        .as_ref()
-        .filter(|s| s.kind == crate::launcher::ProcessKind::Prepare)
-        .map(|s| s.parsed_progress.unwrap_or(2));
-    let preparing = prep_prog.is_some();
-    let cache_ready = ctx.audit.shader_cache_ready && !needs_refresh;
-    let prep_bg = if cache_ready && !preparing {
-        COL_EMERALD_BG
-    } else if ctx.hover == Target::Prepare {
-        COL_PANEL_HOVER
-    } else {
-        COL_PANEL
-    };
-    let prep_bd = if preparing { COL_AMBER } else if cache_ready { COL_EMERALD } else { COL_CYAN };
-    rounded_rect(hdc, prep_r, prep_bg, prep_bd, 14);
-    if let Some(pct) = prep_prog {
-        let bar_r = RECT::new(prep_r.left + 20, prep_r.bottom - 18, prep_r.right - 20, prep_r.bottom - 8);
-        rounded_rect(hdc, bar_r, COL_SIDEBAR, COL_BORDER, 5);
-        let fill_w = ((bar_r.width() * pct.clamp(5, 100) as i32) / 100).max(24);
-        rounded_rect(hdc, RECT::new(bar_r.left, bar_r.top, bar_r.left + fill_w, bar_r.bottom), COL_CYAN, COL_CYAN, 5);
-        let lbl = format!("PREPARING CACHE... {}% ({})", pct, ctx.audit.shader_cache_label);
-        draw_text(hdc, &lbl, RECT::new(prep_r.left + 12, prep_r.top + 8, prep_r.right - 12, prep_r.bottom - 22), ctx.fonts.body_bold, COL_AMBER, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    } else {
-        let cache_size = ctx
-            .audit
-            .shader_cache_label
-            .split('(')
-            .next()
-            .unwrap_or(&ctx.audit.shader_cache_label)
-            .trim();
-        let prep_lbl = if cache_ready {
-            format!("✓ CACHE READY · {cache_size}")
-        } else {
-            "PREPARE CACHE".into()
+    for ((rect, control), label) in l.controls.iter().zip(labels.iter()) {
+        let accent = match control {
+            PlayControl::Dlss => if dlss_active { COL_EMERALD } else { COL_MUTED },
+            PlayControl::FrameGen => if ctx.settings.framegen_x > 0 && dlss_active { COL_CYAN } else { COL_MUTED },
+            PlayControl::Mods => if ctx.settings.viper_mods { COL_EMERALD } else { COL_MUTED },
+            PlayControl::GameKbm => if ctx.settings.game_kbm { COL_MUTED } else { COL_EMERALD },
+            PlayControl::Resolution => if res_lbl == "1080p" { COL_EMERALD } else { COL_CYAN },
+            PlayControl::FpsCap => if fps == 1000 { COL_EMERALD } else { COL_AMBER },
+            PlayControl::Runner => COL_CYAN,
+            PlayControl::MapReticleFix if !reticle_supported => {
+                draw_pill(hdc, *rect, label, ctx.fonts.small_bold, COL_PANEL, COL_MUTED, COL_BORDER);
+                continue;
+            }
+            PlayControl::MapReticleFix => if ctx.settings.map_reticle_fix { COL_EMERALD } else { COL_MUTED },
         };
-        let prep_text_r = RECT::new(prep_r.left + 16, prep_r.top + 2, prep_r.right - 16, prep_r.bottom - 2);
-        draw_text(
-            hdc,
-            &prep_lbl,
-            prep_text_r,
-            ctx.fonts.small_bold,
-            if cache_ready { COL_EMERALD } else { COL_CYAN },
-            DT_END_ELLIPSIS | DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
+        draw_button(hdc, *rect, label, ctx.fonts.small_bold, ctx.hover == control.target(), accent, control.target(), hits);
     }
-    hits.push((prep_r, Target::Prepare));
+    draw_text(hdc, "The patched runner supports modded 1440p, DLSS / FG and the map reticle fix.", l.hint, ctx.fonts.small, COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    let play_r = RECT::new(prep_r.right + gap, actions_y, r.right, actions_y + actions_h);
+    // ── Primary LAUNCH CTA + compact CACHE pill ───────────────────────────────
+    let play_r = l.launch;
     let play_active = ctx.session.is_some();
     let play_bd = if ctx.hover == Target::LaunchOrStop { COL_WHITE } else if play_active { COL_CORAL } else { COL_ORANGE };
     rounded_rect(hdc, play_r, if play_active { COL_CORAL } else { COL_PINK }, play_bd, 14);
@@ -1654,88 +1608,105 @@ unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
     } else {
         ctx.settings.active_runner_kind().badge()
     };
-    let disp_lbl_sub = if crate::runners::is_streamline_runner(&ctx.settings.resolved_runner())
-        && ctx.settings.console_model.eq_ignore_ascii_case("series-x")
-    {
-        "2560 x 1440 (1440p Native)"
-    } else {
-        ctx.settings.display_mode_label()
-    };
     let play_sub = format!(
         "{}  ·  {}  ·  {}  ·  {}",
         play_badge,
         ctx.settings.console_model.to_ascii_uppercase(),
-        disp_lbl_sub,
+        res_lbl,
         if ctx.settings.borderless { "BORDERLESS" } else { "WINDOWED" }
     );
     draw_text(hdc, &play_lbl, RECT::new(play_r.left + 14, play_r.top + 10, play_r.right - 14, play_r.top + 52), ctx.fonts.title, COL_WHITE, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     draw_text(hdc, &play_sub, RECT::new(play_r.left + 14, play_r.top + 50, play_r.right - 14, play_r.bottom - 10), ctx.fonts.small_bold, rgb(255, 232, 240), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     hits.push((play_r, Target::LaunchOrStop));
 
-    // ── Smart Crash Summary / Auto-Doctor / 3-Step Setup / System Tip ─────────
-    let mut card_bottom = actions_y + actions_h;
-    if let Some((code_tag, diag, _log_path)) = ctx.last_crash {
-        let cy = actions_y + actions_h + 14;
-        let ch = (r.bottom - cy - 34).clamp(84, 112);
-        if ch >= 84 {
-            let cr = RECT::new(r.left, cy, r.right, cy + ch);
-            rounded_rect(hdc, cr, COL_CORAL_BG, COL_BORDER, 12);
-            let title = format!("CRASH SUMMARY · EXIT {code_tag}");
-            draw_text(hdc, &title, RECT::new(cr.left + 16, cr.top + 10, cr.right - 340, cr.top + 30), ctx.fonts.small_bold, COL_CORAL, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            draw_text(hdc, diag, RECT::new(cr.left + 16, cr.top + 34, cr.right - 340, cr.bottom - 10), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_WORDBREAK);
+    let prep_prog = ctx.session.as_ref().filter(|s| s.kind == crate::launcher::ProcessKind::Prepare).map(|s| s.parsed_progress.unwrap_or(2));
+    let cache_ready = ctx.audit.shader_cache_ready && !needs_refresh && !ctx.cache_hash_mismatch;
+    let tip_warning = ctx.system_tip.0 && !ctx.system_tip.1.is_empty();
+    let cache_bg = if cache_ready { COL_EMERALD_BG } else if prep_prog.is_some() || tip_warning { COL_AMBER_BG } else { COL_CYAN_BG };
+    let cache_fg = if cache_ready { COL_EMERALD } else if prep_prog.is_some() || tip_warning { COL_AMBER } else { COL_CYAN };
+    rounded_rect(hdc, l.cache, cache_bg, if ctx.hover == Target::Prepare { COL_WHITE } else { cache_fg }, 14);
+    let cache_lbl = if let Some(pct) = prep_prog {
+        format!("PREPARING {pct}%")
+    } else if !ctx.audit.shader_cache_ready {
+        "PREPARE CACHE".into()
+    } else if needs_refresh {
+        "CACHE STALE · PREPARE".into()
+    } else {
+        "✓ CACHE READY".into()
+    };
+    draw_text(hdc, &cache_lbl, RECT::new(l.cache.left + 8, l.cache.top, l.cache.right - 8, l.cache.bottom), ctx.fonts.small_bold, cache_fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    hits.push((l.cache, Target::Prepare));
 
-            // Compact × dismiss control (v1.9.2).
-            let dis_r = RECT::new(cr.right - 46, cr.top + 12, cr.right - 12, cr.top + 42);
-            let zip_r = RECT::new(dis_r.left - 108, cr.top + 16, dis_r.left - 6, cr.top + 52);
-            let log_r = RECT::new(zip_r.left - 96, cr.top + 16, zip_r.left - 6, cr.top + 52);
+    // ── Crash auto-recovery: slim banner, never a modal, never touches saves ──
+    if let Some(reason) = recovery {
+        let rec = compute_recovery_layout(l.recovery_band);
+        rounded_rect(hdc, rec.banner, COL_CORAL_BG, COL_AMBER, 10);
+        draw_text(
+            hdc,
+            &format!("EARLY EXIT · {reason}"),
+            RECT::new(rec.banner.left + 12, rec.banner.top, rec.button.left - 8, rec.banner.bottom),
+            ctx.fonts.small,
+            COL_TEXT,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        draw_button(
+            hdc,
+            rec.button,
+            "SAFE LAUNCH (1080p \u{00B7} Stock Runner)",
+            ctx.fonts.small_bold,
+            ctx.hover == Target::SafeLaunch,
+            COL_EMERALD,
+            Target::SafeLaunch,
+            hits,
+        );
+        draw_button(
+            hdc,
+            rec.dismiss,
+            "\u{00D7}",
+            ctx.fonts.small_bold,
+            ctx.hover == Target::DismissRecovery,
+            COL_MUTED,
+            Target::DismissRecovery,
+            hits,
+        );
+    }
+
+    // ── Single actionable alert band (no green system-tip bar, no playtime bar) ─
+    if l.alert.height() > 0 {
+        let cr = l.alert;
+        if let Some((code_tag, diag, _log_path)) = ctx.last_crash {
+            rounded_rect(hdc, cr, COL_CORAL_BG, COL_BORDER, 12);
+            draw_text(hdc, &format!("CRASH SUMMARY · EXIT {code_tag}"), RECT::new(cr.left + 16, cr.top + 10, cr.right - 386, cr.top + 32), ctx.fonts.small_bold, COL_CORAL, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_text(hdc, diag, RECT::new(cr.left + 16, cr.top + 36, cr.right - 386, cr.bottom - 10), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_WORDBREAK);
+            let dis_r = RECT::new(cr.right - 46, cr.top + 14, cr.right - 12, cr.top + 44);
+            let zip_r = RECT::new(dis_r.left - 108, cr.top + 14, dis_r.left - 6, cr.top + 50);
+            let log_r = RECT::new(zip_r.left - 96, cr.top + 14, zip_r.left - 6, cr.top + 50);
             if crate::guardian::has_last_known_good() {
-                let sb_r = RECT::new(log_r.left - 116, cr.top + 16, log_r.left - 6, cr.top + 52);
+                let sb_r = RECT::new(log_r.left - 116, cr.top + 14, log_r.left - 6, cr.top + 50);
                 draw_button(hdc, sb_r, "SAFE BOOT", ctx.fonts.small_bold, ctx.hover == Target::SafeBootRollback, COL_EMERALD, Target::SafeBootRollback, hits);
             }
             draw_button(hdc, log_r, "OPEN LOG", ctx.fonts.small_bold, ctx.hover == Target::OpenCurrentLog, COL_CYAN, Target::OpenCurrentLog, hits);
             draw_button(hdc, zip_r, "EXPORT ZIP", ctx.fonts.small_bold, ctx.hover == Target::ExportAiBundle, COL_AMBER, Target::ExportAiBundle, hits);
             draw_button(hdc, dis_r, "\u{00D7}", ctx.fonts.small_bold, ctx.hover == Target::DismissCrash, COL_MUTED, Target::DismissCrash, hits);
-            card_bottom = cr.bottom;
-        }
-    } else if ctx.settings.exe.trim().is_empty()
-        || !std::path::Path::new(&ctx.settings.exe).is_file()
-        || !ctx.settings.resolved_runner().is_file()
-        || (ctx.sys.gpu_arch.is_nvidia()
-            && !crate::runners::has_dlss_dlls_beside(&ctx.settings.resolved_runner()))
-        || !ctx.audit.shader_cache_ready
-    {
-        let cy = actions_y + actions_h + 14;
-        let ch = (r.bottom - cy - 34).clamp(84, 108);
-        if ch >= 84 {
-            let cr = RECT::new(r.left, cy, r.right, cy + ch);
+        } else if setup_needed {
             rounded_rect(hdc, cr, COL_PANEL, COL_BORDER, 12);
             draw_text(hdc, "3-STEP FIRST-RUN ONBOARDING", RECT::new(cr.left + 16, cr.top + 10, cr.right - 360, cr.top + 32), ctx.fonts.small_bold, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             let step1 = if !ctx.settings.game_dir.trim().is_empty() && std::path::Path::new(&ctx.settings.game_dir).is_dir() { "1. Game Folder: OK" } else { "1. Pick Game Folder" };
             let step2 = if ctx.settings.resolved_runner().is_file() { "2. NVIDIA Auto-Setup: OK" } else { "2. Click 1-Click NVIDIA Auto-Setup" };
             let step3 = if ctx.settings.active_preset.eq_ignore_ascii_case("auto") { "3. Hit Play (AUTO pre-selected)" } else { "3. Hit Play" };
-            draw_text(hdc, &format!("{step1}  ·  {step2}  ·  {step3}"), RECT::new(cr.left + 16, cr.top + 38, cr.right - 360, cr.bottom - 10), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            draw_text(hdc, &format!("{step1}  ·  {step2}  ·  {step3}"), RECT::new(cr.left + 16, cr.top + 38, cr.right - 360, cr.bottom - 10), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             let auto_r = RECT::new(cr.right - 292, cr.top + 20, cr.right - 14, cr.bottom - 20);
             draw_button(hdc, auto_r, "1-CLICK AUTO-SETUP", ctx.fonts.small_bold, ctx.hover == Target::OneClickAutoSetup, COL_EMERALD, Target::OneClickAutoSetup, hits);
             let br_r = RECT::new(auto_r.left - 134, cr.top + 20, auto_r.left - 8, cr.bottom - 20);
-            draw_button(hdc, br_r, "BROWSE...", ctx.fonts.small_bold, ctx.hover == Target::BrowseExe, COL_AMBER, Target::BrowseExe, hits);
-            card_bottom = cr.bottom;
-        }
-    } else if let Some(doc) = ctx.auto_doctor.filter(|d| d.recommended_fix.is_some()) {
-        let cy = actions_y + actions_h + 14;
-        let ch = (r.bottom - cy - 34).clamp(84, 108);
-        if ch >= 84 {
-            let cr = RECT::new(r.left, cy, r.right, cy + ch);
+            draw_button(hdc, br_r, "BROWSE EXE...", ctx.fonts.small_bold, ctx.hover == Target::BrowseExe, COL_AMBER, Target::BrowseExe, hits);
+        } else if let Some(doc) = doctor {
             rounded_rect(hdc, cr, COL_PANEL, COL_BORDER, 12);
             let hdr = format!(
                 "AUTO-DOCTOR · {} · {:.2} FPS AVG ({:.1}–{:.1}) · GPU {:.1} MS",
-                doc.diagnosis.to_ascii_uppercase(),
-                doc.avg_fps,
-                doc.min_fps,
-                doc.max_fps,
-                doc.gpu_ms
+                doc.diagnosis.to_ascii_uppercase(), doc.avg_fps, doc.min_fps, doc.max_fps, doc.gpu_ms
             );
-            draw_text(hdc, &hdr, RECT::new(cr.left + 16, cr.top + 10, cr.right - 360, cr.top + 32), ctx.fonts.small_bold, if doc.recommended_fix.is_some() { COL_AMBER } else { COL_EMERALD }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            draw_text(hdc, &doc.advice, RECT::new(cr.left + 16, cr.top + 38, cr.right - 360, cr.bottom - 10), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            draw_text(hdc, &hdr, RECT::new(cr.left + 16, cr.top + 10, cr.right - 360, cr.top + 32), ctx.fonts.small_bold, COL_AMBER, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_text(hdc, &doc.advice, RECT::new(cr.left + 16, cr.top + 38, cr.right - 360, cr.bottom - 10), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             let cp_r = RECT::new(cr.right - 118, cr.top + 20, cr.right - 14, cr.bottom - 20);
             draw_button(hdc, cp_r, "COPY MD", ctx.fonts.small_bold, ctx.hover == Target::CopyBenchmarkMd, COL_CYAN, Target::CopyBenchmarkMd, hits);
             let mut next_right = cp_r.left - 8;
@@ -1748,230 +1719,61 @@ unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
                 let pr_r = RECT::new(next_right - 166, cr.top + 20, next_right, cr.bottom - 20);
                 draw_button(hdc, pr_r, "PROMOTE BASELINE (+5%)", ctx.fonts.small_bold, ctx.hover == Target::PromoteBaseline, COL_EMERALD, Target::PromoteBaseline, hits);
             }
-            card_bottom = cr.bottom;
-        }
-    } else if ctx.cache_hash_mismatch {
-        let wy = actions_y + actions_h + 14;
-        if wy + 44 <= r.bottom - 30 {
-            let wr = RECT::new(r.left, wy, r.right, wy + 42);
-            rounded_rect(hdc, wr, COL_AMBER_BG, COL_BORDER, 10);
-            let prep_b = RECT::new(wr.right - 168, wr.top + 7, wr.right - 10, wr.bottom - 7);
-            draw_button(hdc, prep_b, "PREPARE CACHE", ctx.fonts.small_bold, ctx.hover == Target::Prepare, COL_AMBER, Target::Prepare, hits);
-            draw_text(hdc, "RUNNER BINARY CHANGED (SHA-256 MISMATCH) — RUN PREPARE CACHE BEFORE LAUNCHING", RECT::new(wr.left + 16, wr.top, prep_b.left - 12, wr.bottom), ctx.fonts.small_bold, COL_AMBER, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            card_bottom = wr.bottom;
-        }
-    } else if Some(ctx.system_tip.1.as_str()) != ctx.dismissed_warning && !ctx.system_tip.1.is_empty() {
-        let (is_warn, ref tip_msg) = *ctx.system_tip;
-        let wy = actions_y + actions_h + 14;
-        if wy + 44 <= r.bottom - 30 {
-            let wr = RECT::new(r.left, wy, r.right, wy + 42);
-            let bg = if is_warn { COL_AMBER_BG } else { COL_EMERALD_BG };
-            let bd = if is_warn { COL_AMBER } else { COL_EMERALD };
-            rounded_rect(hdc, wr, bg, bd, 12);
-            let text_right = if is_warn {
-                let dis_r = RECT::new(wr.right - 92, wr.top + 7, wr.right - 10, wr.bottom - 7);
-                draw_button(hdc, dis_r, "DISMISS", ctx.fonts.small_bold, ctx.hover == Target::DismissWarning, COL_AMBER, Target::DismissWarning, hits);
-                dis_r.left - 12
-            } else {
-                wr.right - 16
-            };
-            draw_text(
-                hdc,
-                &format!("SYSTEM TIP: {tip_msg}"),
-                RECT::new(wr.left + 16, wr.top, text_right, wr.bottom),
-                ctx.fonts.small_bold,
-                bd,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-            card_bottom = wr.bottom;
         }
     }
 
-    // ── Footer note + Minimize on Play quick toggle ─────────────────────────
-    let note_y = card_bottom + 10;
-    if note_y + 26 <= r.bottom {
-        let min_r = RECT::new(r.right - 178, note_y - 2, r.right, note_y + 24);
-        let min_lbl = if ctx.settings.zero_overhead { "Min on Play: ON" } else { "Min on Play: OFF" };
-        draw_button(hdc, min_r, min_lbl, ctx.fonts.small_bold, ctx.hover == Target::ToggleZeroOverhead, if ctx.settings.zero_overhead { COL_EMERALD } else { COL_MUTED }, Target::ToggleZeroOverhead, hits);
+    // ── Two bottom cards: Live Hardware & Pre-Flight | Last Session ───────────
+    let left_card = l.left_card;
+    let right_card = l.right_card;
+    rounded_rect(hdc, left_card, COL_PANEL, COL_BORDER, 14);
+    let pf = crate::preflight::evaluate(ctx.settings, ctx.sys, ctx.audit);
+    draw_text(hdc, "LIVE HARDWARE & PRE-FLIGHT", RECT::new(left_card.left + 14, left_card.top + 8, left_card.right - 14, left_card.top + 30), ctx.fonts.small_bold, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-        let hud_r = RECT::new(min_r.left - 148, note_y - 2, min_r.left - 8, note_y + 24);
-        let foot = format!("{} · {}", ctx.playtime_label, ctx.sys.gpu_arch.label());
-        draw_text(
-            hdc,
-            &foot,
-            RECT::new(r.left + 4, note_y, min_r.left - 10, note_y + 22),
-            ctx.fonts.small,
-            COL_MUTED,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
+    let bars_x = left_card.left + 14;
+    let bars_w = ((left_card.width() - 36) * 48) / 100;
+    let mut by = left_card.top + 36;
+    let tex_pct: u32 = ctx.settings.texture_room_percent.trim().parse().unwrap_or(85);
+    let vram_gb = if ctx.sys.vram_gb > 0.5 { ctx.sys.vram_gb } else { 12.0 };
+    let ceil_mb = ((vram_gb * 1024.0) * (tex_pct as f64 / 100.0)) as u32;
+    let ram_used = (ctx.sys.total_ram_gb - ctx.sys.avail_ram_gb).max(0.0);
+    let ram_pct = ctx.ram_history.last().copied().unwrap_or(ctx.sys.mem_load_pct.min(100));
+    let com_used = (ctx.sys.total_commit_gb - ctx.sys.avail_commit_gb).max(0.0);
+    let com_pct = ctx.commit_history.last().copied().unwrap_or(0);
+    let bar_rows = [
+        (format!("VRAM {:.1}G · {}% CEIL (~{} MB)", vram_gb, tex_pct, ceil_mb), tex_pct.clamp(5, 100), if tex_pct >= 92 { COL_AMBER } else { COL_EMERALD }),
+        (format!("RAM {:.1}/{:.1} GB ({}%)", ram_used, ctx.sys.total_ram_gb, ram_pct), ram_pct.clamp(2, 100), if ram_pct >= 88 { COL_CORAL } else { COL_CYAN }),
+        (format!("COMMIT {:.1}/{:.1} GB ({}%)", com_used, ctx.sys.total_commit_gb, com_pct), com_pct.clamp(2, 100), if com_pct >= 88 { COL_CORAL } else if com_pct >= 72 { COL_AMBER } else { COL_PINK }),
+    ];
+    for (lbl, pct, col) in bar_rows {
+        if by + 24 > left_card.bottom - 6 { break; }
+        draw_text(hdc, &lbl, RECT::new(bars_x, by, bars_x + bars_w, by + 16), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        draw_progress_bar(hdc, RECT::new(bars_x, by + 17, bars_x + bars_w, by + 23), pct, col);
+        by += 27;
+    }
+    let chk_x = bars_x + bars_w + 14;
+    let mut cy = left_card.top + 36;
+    for (ok, msg) in &pf.checks {
+        if cy + 16 > left_card.bottom - 6 { break; }
+        let prefix = if *ok { "✓ " } else { "! " };
+        draw_text(hdc, &format!("{prefix}{msg}"), RECT::new(chk_x, cy, left_card.right - 12, cy + 16), ctx.fonts.small, if *ok { COL_EMERALD } else { COL_AMBER }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        cy += 17;
     }
 
-    // ── Live 2-Column Dashboard (fills remaining lower half of PLAY tab) ───
-    let dash_y = note_y + 32;
-    if r.bottom - dash_y >= 112 {
-        let dash_gap = 16;
-        let dash_w = (r.width() - dash_gap) / 2;
-        let left_card = RECT::new(r.left, dash_y, r.left + dash_w, r.bottom - 2);
-        let right_card = RECT::new(left_card.right + dash_gap, dash_y, r.right, r.bottom - 2);
-
-        // Left Card: LIVE HARDWARE & PRE-FLIGHT BREAKDOWN
-        rounded_rect(hdc, left_card, COL_PANEL, COL_BORDER, 14);
-        let pf = crate::preflight::evaluate(ctx.settings, ctx.sys, ctx.audit);
-        draw_text(
-            hdc,
-            "LIVE HARDWARE & PRE-FLIGHT",
-            RECT::new(left_card.left + 14, left_card.top + 8, left_card.right - 14, left_card.top + 30),
-            ctx.fonts.small_bold,
-            COL_CYAN,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-
-        let bars_x = left_card.left + 14;
-        let bars_w = ((left_card.width() - 36) * 48) / 100;
-        let mut by = left_card.top + 36;
-        let tex_pct: u32 = ctx.settings.texture_room_percent.trim().parse().unwrap_or(85);
-        let vram_gb = if ctx.sys.vram_gb > 0.5 { ctx.sys.vram_gb } else { 12.0 };
-        let ceil_mb = ((vram_gb * 1024.0) * (tex_pct as f64 / 100.0)) as u32;
-        let ram_used = (ctx.sys.total_ram_gb - ctx.sys.avail_ram_gb).max(0.0);
-        let ram_pct = ctx.ram_history.last().copied().unwrap_or(ctx.sys.mem_load_pct.min(100));
-        let com_used = (ctx.sys.total_commit_gb - ctx.sys.avail_commit_gb).max(0.0);
-        let com_pct = ctx.commit_history.last().copied().unwrap_or(0);
-
-        let bar_rows = [
-            (
-                format!("VRAM {:.1}G · {}% CEIL (~{} MB)", vram_gb, tex_pct, ceil_mb),
-                tex_pct.clamp(5, 100),
-                if tex_pct >= 92 { COL_AMBER } else { COL_EMERALD },
-            ),
-            (
-                format!("RAM {:.1}/{:.1} GB ({}%)", ram_used, ctx.sys.total_ram_gb, ram_pct),
-                ram_pct.clamp(2, 100),
-                if ram_pct >= 88 { COL_CORAL } else { COL_CYAN },
-            ),
-            (
-                format!("COMMIT {:.1}/{:.1} GB ({}%)", com_used, ctx.sys.total_commit_gb, com_pct),
-                com_pct.clamp(2, 100),
-                if com_pct >= 88 { COL_CORAL } else if com_pct >= 72 { COL_AMBER } else { COL_PINK },
-            ),
-        ];
-        for (lbl, pct, col) in bar_rows {
-            if by + 24 > left_card.bottom - 6 {
-                break;
-            }
-            draw_text(hdc, &lbl, RECT::new(bars_x, by, bars_x + bars_w, by + 16), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            draw_progress_bar(hdc, RECT::new(bars_x, by + 17, bars_x + bars_w, by + 23), pct, col);
-            by += 27;
-        }
-
-        let chk_x = bars_x + bars_w + 14;
-        let chk_r_edge = left_card.right - 12;
-        let mut cy = left_card.top + 36;
-        for (ok, msg) in &pf.checks {
-            if cy + 16 > left_card.bottom - 6 {
-                break;
-            }
-            let prefix = if *ok { "✓ " } else { "! " };
-            draw_text(
-                hdc,
-                &format!("{prefix}{msg}"),
-                RECT::new(chk_x, cy, chk_r_edge, cy + 16),
-                ctx.fonts.small,
-                if *ok { COL_EMERALD } else { COL_AMBER },
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-            cy += 17;
-        }
-
-        // Right Card: LAST SESSION & LIVE ACTIVITY
-        rounded_rect(hdc, right_card, COL_PANEL, COL_BORDER, 14);
-        let vlog_r = RECT::new(right_card.right - 104, right_card.top + 8, right_card.right - 12, right_card.top + 30);
-        draw_button(hdc, vlog_r, "VIEW LOGS", ctx.fonts.small_bold, ctx.hover == Target::ViewLogsQuick, COL_CYAN, Target::ViewLogsQuick, hits);
-        draw_text(
-            hdc,
-            "LAST SESSION & LIVE ACTIVITY",
-            RECT::new(right_card.left + 14, right_card.top + 8, vlog_r.left - 8, right_card.top + 30),
-            ctx.fonts.small_bold,
-            COL_ORANGE,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-
-        let mut ry = right_card.top + 34;
-        let sess_summary = if let Some(rec) = ctx.recent_sessions.first() {
-            format!(
-                "{} · {} · {}s · {}",
-                rec.runner, rec.console, rec.duration_secs, rec.peak_fps
-            )
-        } else {
-            "No completed session recorded yet — launch the runner to benchmark.".into()
-        };
-        draw_text(
-            hdc,
-            &sess_summary,
-            RECT::new(right_card.left + 14, ry, right_card.right - 14, ry + 18),
-            ctx.fonts.small_bold,
-            COL_WHITE,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-        ry += 20;
-        // v1.9.2: one-line bottleneck verdict from the newest session log.
-        let verdict = crate::telemetry::session_bottleneck_verdict();
-        let verdict_col = if verdict.starts_with("Healthy") { COL_EMERALD } else { COL_AMBER };
-        draw_text(
-            hdc,
-            &verdict,
-            RECT::new(right_card.left + 14, ry, right_card.right - 14, ry + 18),
-            ctx.fonts.small,
-            verdict_col,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-        ry += 20;
-
-        if ctx.fps_history.len() >= 2 && ry + 28 < right_card.bottom - 36 {
-            let scaled: Vec<u32> = ctx.fps_history.iter().map(|&v| ((v * 100) / 350).min(100)).collect();
-            draw_sparkline(hdc, RECT::new(right_card.left + 14, ry, right_card.right - 14, ry + 24), &scaled, COL_EMERALD);
-            ry += 28;
-        }
-
-        let tail: Vec<&String> = ctx.log_lines.iter().rev().filter(|l| !l.trim().is_empty()).take(5).collect();
-        if tail.is_empty() {
-            draw_text(
-                hdc,
-                "Waiting for runner output...",
-                RECT::new(right_card.left + 14, ry, right_card.right - 14, ry + 18),
-                ctx.fonts.mono,
-                COL_DIM,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-        } else {
-            for line in tail.into_iter().rev() {
-                if ry + 15 > right_card.bottom - 4 {
-                    break;
-                }
-                let col = if crate::diagnostics::is_known_wave32_note(line) {
-                    COL_CYAN
-                } else if line.to_ascii_lowercase().contains("error") {
-                    COL_CORAL
-                } else if line.to_ascii_lowercase().contains("warn") {
-                    COL_AMBER
-                } else {
-                    COL_MUTED
-                };
-                let short = compact_log_line(line);
-                draw_text(
-                    hdc,
-                    &short,
-                    RECT::new(right_card.left + 14, ry, right_card.right - 14, ry + 15),
-                    ctx.fonts.mono,
-                    col,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
-                ry += 15;
-            }
-        }
-    }
+    rounded_rect(hdc, right_card, COL_PANEL, COL_BORDER, 14);
+    let vlog_r = RECT::new(right_card.right - 104, right_card.top + 8, right_card.right - 12, right_card.top + 30);
+    draw_button(hdc, vlog_r, "VIEW LOGS", ctx.fonts.small_bold, ctx.hover == Target::ViewLogsQuick, COL_CYAN, Target::ViewLogsQuick, hits);
+    draw_text(hdc, "LAST SESSION", RECT::new(right_card.left + 14, right_card.top + 8, vlog_r.left - 8, right_card.top + 30), ctx.fonts.small_bold, COL_ORANGE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let ry = right_card.top + 36;
+    let sess_summary = if let Some(rec) = ctx.recent_sessions.iter().find(|rec| {
+        rec.duration_secs >= 5 && rec.kind.eq_ignore_ascii_case(crate::launcher::ProcessKind::Game.label())
+    }) {
+        format!("{} · {} · {}s · {} · {}", rec.runner, rec.console, rec.duration_secs, rec.peak_fps, ctx.playtime_label)
+    } else {
+        format!("No completed session recorded yet · {}", ctx.playtime_label)
+    };
+    draw_text(hdc, &sess_summary, RECT::new(right_card.left + 14, ry, right_card.right - 14, ry + 18), ctx.fonts.small_bold, COL_WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
-/// Compact VIper Mods sub-view, rendered inside the RUNNERS tab (no 6th top-level tab).
 unsafe fn draw_viper_panel(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT, Target)>) {
     draw_text(
         hdc,
@@ -2287,7 +2089,7 @@ unsafe fn draw_runners(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(R
             format!("{}{}", run.name, prof_tag)
         };
         draw_text(hdc, &title_str, RECT::new(cr.left + 12, cr.top + 6, text_right.max(cr.left + 120), cr.top + 26), ctx.fonts.body_bold, COL_WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        let dlss_tag = if dlss_ready { "  ·  DLSS / FG READY (F1 MENU · F3 STATS)" } else { "" };
+        let dlss_tag = if crate::runners::is_viper_aware_runner(&run.path) { "  ·  DLSS / FG + VIPER MODS" } else if dlss_ready { "  ·  DLSS / FG READY (F1 MENU · F3 STATS)" } else { "" };
         let sub_r = if !run.built_at.is_empty() {
             format!("{}  ·  Updated {}  ·  Cache: {}{}", run.size_label, run.built_at, run.cache_label, dlss_tag)
         } else {
@@ -2348,7 +2150,7 @@ Click SYNC LIVE to retry or PORTWATCH VI to open in browser."),
         let msg = if ctx.portwatch_syncing {
             "Fetching live standings from https://portwatch-vi.xyz/tracker.json ..."
         } else {
-            "Click SYNC LIVE to scan the latest public compatibility-runner forks, forks, and ray-tracing builds from portwatch-vi.xyz."
+            "Click SYNC LIVE to scan the latest EDITION VI PC ports, forks, and ray-tracing builds from portwatch-vi.xyz."
         };
         draw_text(hdc, msg, RECT::new(right_r.left + 16, right_r.top + 48, right_r.right - 16, right_r.top + 120), ctx.fonts.body, COL_MUTED, DT_LEFT | DT_WORDBREAK);
         return;
@@ -2548,7 +2350,7 @@ unsafe fn draw_tuning(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RE
     let flt_lbl = format!("FILTER: {}", ctx.adv_filter);
     draw_button(hdc, flt_r, &flt_lbl, ctx.fonts.small_bold, ctx.hover == Target::CycleAdvFilter, COL_CYAN, Target::CycleAdvFilter, hits);
 
-    let active_env_count = crate::launcher::build_victory_env(ctx.settings).len();
+    let active_env_count = crate::launcher::build_alt_env(ctx.settings).len();
     let tuning_sub = format!(
         "{active_env_count} verified env flags active  ·  Click any section header to collapse/expand  ·  Scroll for more"
     );
@@ -2702,7 +2504,7 @@ unsafe fn draw_tuning(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RE
     let s1_items: [(&str, &str, bool, bool, &str, Target); 7] = [
         ("FORCE DEDICATED GPU (HIGH PERF)", &dgpu_desc, ctx.settings.prefer_dgpu, false, if ctx.settings.prefer_dgpu { "ON" } else { "OFF" }, Target::TogglePreferDgpu),
         ("HIGH PRIORITY & NO THROTTLING", "Boosts active runner to High priority and disables EcoQoS.", ctx.settings.high_priority, false, if ctx.settings.high_priority { "ON" } else { "OFF" }, Target::ToggleHighPriority),
-        ("ZERO-OVERHEAD PLAY MODE", "Auto-minimizes GameMaster6 & suspends all background polling while playing.", ctx.settings.zero_overhead, false, if ctx.settings.zero_overhead { "ON" } else { "OFF" }, Target::ToggleZeroOverhead),
+        ("ZERO-OVERHEAD PLAY MODE", "Auto-minimizes Game Master & suspends all background polling while playing.", ctx.settings.zero_overhead, false, if ctx.settings.zero_overhead { "ON" } else { "OFF" }, Target::ToggleZeroOverhead),
         ("MOUSE CAPTURE / HIDE CURSOR", "VICTORY_MOUSE_CAPTURE=1 (hides & clips Windows cursor inside game).", ctx.settings.mouse_capture, false, if ctx.settings.mouse_capture { "ON" } else { "OFF" }, Target::ToggleMouseCapture),
         ("ISOLATED PER-RUNNER CACHE", "Per-fork VICTORY_CACHE_DIR (keep OFF to share global cache).", ctx.settings.isolated_cache, false, if ctx.settings.isolated_cache { "ON" } else { "OFF" }, Target::ToggleIsolatedCache),
         ("FAST CORES", "Pin submit & relay threads to performance P-cores.", ctx.settings.fast_cores, false, if ctx.settings.fast_cores { "ON" } else { "OFF" }, Target::ToggleFastCores),
@@ -2819,10 +2621,8 @@ unsafe fn draw_tuning(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RE
         }
         y += ((s4_items.len() + 2) / 3) as i32 * (row_h + row_gap);
 
-        let c2_gap = 12;
-        let c2_w = (inner_w - c2_gap) / 2;
         let last_h = 68;
-        // v1.9.2: NVIDIA-only path — the host upscaler DLL folder row has been removed.
+        // NVIDIA-only path — the host upscaler DLL folder row has been removed.
         let sl_card = RECT::new(left_x, y, left_x + inner_w, y + last_h);
         rounded_rect(hdc, sl_card, COL_PANEL_ALT, COL_BORDER, 11);
         draw_text(hdc, "SHADER LOOP LIMIT (VICTORY_SHADER_LOOP_LIMIT)", RECT::new(sl_card.left + 12, sl_card.top + 6, sl_card.right - 12, sl_card.top + 24), ctx.fonts.small_bold, COL_PINK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -3035,7 +2835,7 @@ unsafe fn draw_logs(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
                 draw_text(hdc, &l2, RECT::new(br.left + 8, br.top + 28, br.right - 8, br.bottom - 4), ctx.fonts.small, COL_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             }
         } else {
-            draw_text(hdc, "COMPARE LAST 2 RUNS: Need at least 2 Game-*.log files in logs\\ (use BENCHMARK RUN for full FPS telemetry).", RECT::new(cmp_r.left + 14, cmp_r.top + 10, cmp_r.right - 14, cmp_r.bottom - 10), ctx.fonts.body, COL_MUTED, DT_LEFT | DT_VCENTER | DT_WORDBREAK);
+            draw_text(hdc, "COMPARE LAST 2 RUNS: Need at least 2 GM6-*.log files in logs\\ (use BENCHMARK RUN for full FPS telemetry).", RECT::new(cmp_r.left + 14, cmp_r.top + 10, cmp_r.right - 14, cmp_r.bottom - 10), ctx.fonts.body, COL_MUTED, DT_LEFT | DT_VCENTER | DT_WORDBREAK);
         }
         term_r.top += 102;
     }
@@ -3055,7 +2855,7 @@ unsafe fn draw_logs(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
         fx += fw + 6;
     }
     let cp_r = RECT::new(fbar.right - 108, fbar.top, fbar.right, fbar.bottom - 2);
-    draw_button(hdc, cp_r, "COPY TAIL", ctx.fonts.small_bold, ctx.hover == Target::CopyLogmil, COL_EMERALD, Target::CopyLogmil, hits);
+    draw_button(hdc, cp_r, "COPY TAIL", ctx.fonts.small_bold, ctx.hover == Target::CopyTail, COL_EMERALD, Target::CopyTail, hits);
     term_r.top += 34;
 
     rounded_rect(hdc, term_r, rgb(10, 8, 18), COL_BORDER, 12);
@@ -3198,7 +2998,6 @@ unsafe fn draw_bench_input(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Ve
 
     // KBM stand-in keybind remapper removed; native keyboard & mouse handled by VIctory-NVIDIA (VICTORY_MOUSE_CAPTURE=1).
 
-    // RIGHT PANE: Shader Translator Census Card + Live FPS Curve + Runner Benchmark Leaderboard
     // ---- SAVE SNAPSHOTS (.zip in backups\saves\) : filename, size, timestamp, OPEN FOLDER / RESTORE ----
     {
         let snaps_y0 = pad_card.bottom + 10;
@@ -3225,6 +3024,7 @@ unsafe fn draw_bench_input(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Ve
         }
     }
 
+    // RIGHT PANE: Shader Translator Census Card + Live FPS Curve + Runner Benchmark Leaderboard
     rounded_rect(hdc, right_r, COL_SIDEBAR, COL_BORDER, 12);
     let mut right_top = right_r.top + 10;
 
@@ -3274,14 +3074,16 @@ unsafe fn draw_bench_input(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Ve
     }
     draw_text(hdc, "SESSION BENCHMARK LEADERBOARD", RECT::new(right_r.left + 14, right_top, right_r.right - 14, right_top + 20), ctx.fonts.small_bold, COL_ORANGE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    if ctx.recent_sessions.is_empty() {
-        draw_text(hdc, "No recorded sessions yet.\n\nLaunch the runner and play for a few seconds — GameMaster6 automatically logs FPS, duration, exit code, and slowest shader per runner.", RECT::new(right_r.left + 16, right_top + 26, right_r.right - 16, right_r.bottom - 16), ctx.fonts.body, COL_MUTED, DT_LEFT | DT_WORDBREAK);
+    // Sessions under 10 s are aborted launches, not benchmarks.
+    let eligible = leaderboard_sessions(ctx.recent_sessions);
+    if eligible.is_empty() {
+        draw_text(hdc, "No benchmark sessions yet.\n\nLaunch EDITION VI and play for at least 10 seconds — Game Master automatically logs FPS, duration, exit code, and slowest shader per runner.", RECT::new(right_r.left + 16, right_top + 26, right_r.right - 16, right_r.bottom - 16), ctx.fonts.body, COL_MUTED, DT_LEFT | DT_WORDBREAK);
         return;
     }
 
-    let best_ts = best_session(ctx.recent_sessions).map(|b| b.timestamp).unwrap_or_default();
+    let best_ts = best_session(&eligible).map(|b| b.timestamp).unwrap_or_default();
     let mut sy = right_top + 24;
-    for (idx, rec) in ctx.recent_sessions.iter().enumerate() {
+    for (idx, rec) in eligible.iter().enumerate() {
         if sy + 50 > right_r.bottom - 8 {
             break;
         }
@@ -3621,7 +3423,7 @@ unsafe fn draw_dock(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
 }
 
 /// Strictly matches a local discovered runner against a PortWatch Live Feed project.
-/// Prevents `runners\victory\victory.exe` from falsely matching upstream `Marvisak/VIctory`
+/// Prevents `runners\alt\victory.exe` from falsely matching upstream `Marvisak/VIctory`
 /// via substring path matching on `victory`.
 pub(crate) fn matches_portwatch_project(
     r: &crate::runners::DiscoveredRunner,
@@ -3634,7 +3436,7 @@ pub(crate) fn matches_portwatch_project(
     if !repo_lc.is_empty() && rr == repo_lc {
         return true;
     }
-    if r.kind == crate::runners::RunnerKind::victory && repo_lc == "marvisak/victory" {
+    if r.kind == crate::runners::RunnerKind::Alt && repo_lc == "marvisak/victory" {
         return false;
     }
     let parent_folder = r
@@ -3656,8 +3458,9 @@ pub(crate) fn matches_portwatch_project(
 
 #[cfg(test)]
 mod tests {
-    use super::matches_portwatch_project;
+    use super::{leaderboard_sessions, matches_portwatch_project};
     use super::RECT;
+    use crate::telemetry::SessionRecord;
     use crate::runners::{DiscoveredRunner, RunnerKind};
     use std::path::PathBuf;
 
@@ -3665,35 +3468,123 @@ mod tests {
     fn mods_layout_never_overlaps_or_clips() {
         for (w, h) in [(1424, 976), (1920, 1080)] {
             let r = RECT::new(126, 76, w - 16, h - 52);
-            let content_w = r.width();
-            let l = super::compute_mods_layout(r, 3);
+            let l = super::compute_mods_layout(r, 12);
             // MANDATORY hard geometric assertions.
             assert!(l.right_col.left > l.left_col.right, "must be a true 2-column grid");
             assert!(l.repatch_btn.bottom <= l.grid_rect.top, "action buttons belong in the top header");
-            assert!(
-                l.toggle_rows[0].right - l.toggle_rows[0].left < (content_w * 55 / 100),
-                "toggle rows must not be full-width stretched bars"
-            );
-            assert!(
-                l.guide_cols[1].left > l.guide_cols[0].right && l.guide_cols[2].left > l.guide_cols[1].right,
-                "guide columns must have fixed, non-overlapping X positions"
-            );
-            let rects = [l.strip, l.left_col, l.right_col, l.safety_card, l.guide_card];
+            assert!(l.mods_pill.right < l.kbm_pill.left && l.kbm_pill.right < l.patched_pill.left, "strip pills must not overlap");
+            for i in 1..l.guide_rows.len() {
+                assert!(l.guide_rows[i].top >= l.guide_rows[i - 1].bottom, "guide rows must not overlap");
+                assert!(l.guide_keys[i].left > l.guide_rows[i].left + 100, "key column must be fixed-width");
+                assert!(l.guide_keys[i].right <= l.guide_rows[i].right, "key column must stay inside row");
+            }
+            assert!(l.backup_row.top >= l.guide_rows.last().unwrap().bottom, "backup row below guide");
+            assert!(l.shield_row.top >= l.backup_row.bottom, "GateShield row below backup");
+            assert!(l.shield_row.bottom <= l.footer_tip.top, "footer tip below GateShield");
+            let rects = [l.strip, l.left_col, l.right_col, l.guide_card, l.backup_row, l.shield_row];
             for (i, rect) in rects.iter().enumerate() {
                 assert!(rect.left >= r.left && rect.right <= r.right, "x clip {i}");
                 assert!(rect.top >= r.top && rect.bottom <= r.bottom, "y clip {i}");
             }
             assert!(l.guide_card.bottom <= l.left_col.bottom, "right column must align with left");
+            assert!(l.subtab_market.left > l.subtab_installed.right, "sub-tabs must not overlap");
+            assert!(l.page_next.left > l.page_prev.right, "paging buttons must not overlap");
+            assert!(l.page_label.left > l.page_next.right, "page label must not overlap buttons");
+            if let Some(first_row) = l.mod_rows.first() {
+                assert!(first_row.top >= l.page_prev.bottom, "mod rows must start below paging controls");
+            }
         }
     }
 
     #[test]
-    fn victory_does_not_match_marvisak_victory() {
+    fn play_layout_never_overlaps_at_target_resolutions() {
+        let overlaps = |a: &RECT, b: &RECT| -> bool {
+            a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+        };
+        for (w, h) in [(1424, 976), (1920, 1080)] {
+            let r = RECT::new(126, 84, w - 16, h - 26);
+            for alert_h in [0, 96] {
+                let l = super::compute_play_layout(r, false, alert_h, false);
+                assert!(l.strip.top > l.hero.bottom, "quick strip must sit below hero");
+                assert!(l.hint.top >= l.controls[4].0.bottom, "hint must sit below config row 2");
+                for i in 0..l.controls.len() {
+                    for j in (i + 1)..l.controls.len() {
+                        assert!(!overlaps(&l.controls[i].0, &l.controls[j].0), "config buttons {i}/{j} overlap");
+                    }
+                    let (rect, _) = l.controls[i];
+                    assert!(rect.left >= r.left && rect.right <= r.right, "config button x clip {i}");
+                    assert!(rect.top >= r.top && rect.bottom <= r.bottom, "config button y clip {i}");
+                }
+                assert!(!overlaps(&l.launch, &l.cache), "LAUNCH and CACHE pill overlap");
+                assert!(l.actions.top > l.strip.bottom, "actions must sit below quick config");
+                if alert_h > 0 {
+                    assert!(l.alert.height() > 0);
+                    assert!(l.alert.top >= l.actions.bottom);
+                    assert!(l.left_card.top >= l.alert.bottom, "bottom cards must sit below alert");
+                } else {
+                    assert!(l.left_card.top >= l.actions.bottom);
+                }
+                assert!(l.right_card.left > l.left_card.right, "two bottom cards must not overlap");
+                assert!(l.left_card.bottom <= r.bottom && l.right_card.bottom <= r.bottom, "clip bottom cards");
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_banner_uses_shared_non_overlapping_hit_rects() {
+        let r = RECT::new(126, 84, 1408, 950);
+        let l = super::compute_play_layout(r, false, 96, true);
+        let rec = super::compute_recovery_layout(l.recovery_band);
+        assert!(rec.banner.height() > 0);
+        assert!(rec.button.left > rec.banner.left && rec.button.right < rec.banner.right);
+        assert!(rec.dismiss.left >= rec.button.right, "dismiss must not cover SAFE LAUNCH");
+        assert!(rec.banner.top >= l.actions.bottom, "banner sits below the CTA row");
+        assert!(rec.button.contains(rec.button.left + 8, rec.button.top + 8), "painted rect is the hit rect");
+        let plain = super::compute_play_layout(r, false, 0, false);
+        assert_eq!(plain.recovery_band.width(), 0, "no phantom banner when recovery is absent");
+        let _ = l.alert;
+    }
+
+    #[test]
+    fn market_scroll_is_bounded_for_nine_plus_mods() {
+        let r = RECT::new(126, 76, 1408, 950);
+        let page = super::compute_mods_layout(r, 12).mod_rows.len().max(1);
+        assert!(page >= 4 && page <= 8);
+        assert_eq!(super::clamp_market_scroll(0, 12, page), 0);
+        assert_eq!(super::clamp_market_scroll(99, 12, page), 12 - page);
+        assert_eq!(super::clamp_market_scroll(3, 12, page), 3.min(12 - page));
+        assert_eq!(super::clamp_market_scroll(99, 0, page), 0, "empty list never scrolls");
+        assert_eq!(super::clamp_market_scroll(5, 12, 0), 5, "zero page size is treated as 1 item");
+    }
+
+    #[test]
+    fn leaderboard_filters_sessions_shorter_than_10_seconds() {
+        let rec = |secs: u64, tag: &str| SessionRecord {
+            timestamp: tag.into(),
+            runner: "victory".into(),
+            adapter: "RTX".into(),
+            console: "series-x".into(),
+            kind: "GAME RUNNER".into(),
+            duration_secs: secs,
+            exit_code: "0".into(),
+            peak_fps: "60".into(),
+            top_shader: "-".into(),
+        };
+        let sessions = vec![rec(9, "too-short"), rec(10, "boundary"), rec(74, "real")];
+        let shown = leaderboard_sessions(&sessions);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0].timestamp, "boundary");
+        assert_eq!(shown[1].timestamp, "real");
+        assert!(leaderboard_sessions(&[rec(0, "instant"), rec(3, "abort")]).is_empty());
+    }
+
+    #[test]
+    fn alt_does_not_match_marvisak_victory() {
         let runners_root = PathBuf::from(r"C:\GM\runners");
-        let victory = DiscoveredRunner {
-            name: "victory".into(),
-            path: runners_root.join("victory").join("victory.exe"),
-            kind: RunnerKind::victory,
+        let alt = DiscoveredRunner {
+            name: "alt".into(),
+            path: runners_root.join("alt").join("victory.exe"),
+            kind: RunnerKind::Alt,
             size_label: "9.5 MB".into(),
             cache_label: "global".into(),
             has_backup: false,
@@ -3702,7 +3593,7 @@ mod tests {
             built_at: String::new(),
         };
         assert!(!matches_portwatch_project(
-            &victory,
+            &alt,
             &runners_root,
             "victory",
             "victory",

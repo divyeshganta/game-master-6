@@ -7,7 +7,7 @@ use crate::win32::hardlink_or_copy;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RunnerKind {
-    victory,
+    Alt,
     LocalZtrx,
     VictoryFork,
     Victory,
@@ -20,7 +20,7 @@ pub enum RunnerKind {
 impl RunnerKind {
     pub fn id(self) -> &'static str {
         match self {
-            RunnerKind::victory => "victory",
+            RunnerKind::Alt => "alt",
             RunnerKind::LocalZtrx => "local-ztrx",
             RunnerKind::VictoryFork => "victory-fork",
             RunnerKind::Victory => "victory",
@@ -33,7 +33,7 @@ impl RunnerKind {
 
     pub fn badge(self) -> &'static str {
         match self {
-            RunnerKind::victory => "victory · BASELINE",
+            RunnerKind::Alt => "ALT · BASELINE",
             RunnerKind::LocalZtrx => "LOCAL ZTRX",
             RunnerKind::VictoryFork => "VICTORY-FORK · RT",
             RunnerKind::Victory => "VICTORY UPSTREAM",
@@ -46,7 +46,7 @@ impl RunnerKind {
 
     pub fn from_id(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "victory" | "cool_fox" | "cool-fox" => Some(RunnerKind::victory),
+            "alt" | "cool_fox" | "cool-fox" => Some(RunnerKind::Alt),
             "local-ztrx" | "local_ztrx" | "ztrx" | "zettrox" => Some(RunnerKind::LocalZtrx),
             "victory-fork" | "victory_fork" | "hyphennn" => Some(RunnerKind::VictoryFork),
             "victory" => Some(RunnerKind::Victory),
@@ -61,7 +61,7 @@ impl RunnerKind {
     pub fn is_victory_family(self) -> bool {
         matches!(
             self,
-            RunnerKind::victory | RunnerKind::LocalZtrx | RunnerKind::VictoryFork | RunnerKind::Victory | RunnerKind::VictoryDiag
+            RunnerKind::Alt | RunnerKind::LocalZtrx | RunnerKind::VictoryFork | RunnerKind::Victory | RunnerKind::VictoryDiag
         )
     }
 
@@ -71,8 +71,8 @@ impl RunnerKind {
 
     pub fn detect_from_path(path: &Path) -> Self {
         let lower = path.to_string_lossy().to_ascii_lowercase();
-        if lower.contains("victory") || lower.contains("cool_fox") || lower.contains("overnight-tuned") {
-            RunnerKind::victory
+        if lower.contains("alt") || lower.contains("cool_fox") || lower.contains("overnight-tuned") {
+            RunnerKind::Alt
         } else if lower.contains("diag") {
             RunnerKind::VictoryDiag
         } else if lower.contains("ztrx") || lower.contains("zettrox") {
@@ -97,14 +97,14 @@ impl RunnerKind {
 
     pub fn cycle_next(self) -> Self {
         match self {
-            RunnerKind::victory => RunnerKind::VictoryFork,
+            RunnerKind::Alt => RunnerKind::VictoryFork,
             RunnerKind::LocalZtrx => RunnerKind::VictoryFork,
             RunnerKind::VictoryFork => RunnerKind::Victory,
             RunnerKind::Victory => RunnerKind::VictoryDiag,
             RunnerKind::VictoryDiag => RunnerKind::Xcl,
             RunnerKind::Xcl => RunnerKind::Xbox2Windows,
             RunnerKind::Xbox2Windows => RunnerKind::Generic,
-            RunnerKind::Generic => RunnerKind::victory,
+            RunnerKind::Generic => RunnerKind::Alt,
         }
     }
 }
@@ -349,12 +349,24 @@ fn is_exe(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
+pub fn viper_aware_runner_path() -> PathBuf {
+    runners_dir().join("victory-nvidia-viper").join("victory.exe")
+}
+
+pub fn is_viper_aware_runner(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case("victory.exe"))
+        && path.parent().and_then(Path::file_name).and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("victory-nvidia-viper"))
+}
+
 pub fn discover_runners(s: &Settings) -> Vec<DiscoveredRunner> {
     let mut found: Vec<DiscoveredRunner> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
 
     let mut push_candidate = |p: PathBuf, forced_kind: Option<RunnerKind>| {
-        if !p.is_file() || is_junk_helper_exe(&p) {
+        if !p.is_file() || is_junk_helper_exe(&p)
+            || p.file_name().is_some_and(|name| name.eq_ignore_ascii_case("viper.exe"))
+        {
             return;
         }
         let key = p.to_string_lossy().to_ascii_lowercase();
@@ -401,8 +413,8 @@ pub fn discover_runners(s: &Settings) -> Vec<DiscoveredRunner> {
         "xcl.exe",
         "xbox2windows.exe",
         "tuxbox.exe",
-        "nativex.exe",
-        "opennative.exe",
+        "titlex.exe",
+        "opentitle.exe",
     ] {
         push_candidate(app.join(fname), None);
     }
@@ -744,7 +756,7 @@ pub fn is_streamline_runner(exe_path: &Path) -> bool {
 }
 
 pub fn parse_victory_settings(path: &Path) -> Vec<(String, String)> {
-    // v1.7.0: read bytes and strip a UTF-8 BOM before splitting keys, so
+    // v16.6.0: read bytes and strip a UTF-8 BOM before splitting keys, so
     // VICTORY_MENU_CONSOLE is never duplicated by a BOM-prefixed first line.
     let Ok(bytes) = fs::read(path) else {
         return Vec::new();
@@ -919,11 +931,22 @@ pub fn sync_to_victory_settings(s: &Settings, runner_path: &Path) -> Result<(), 
     // Modded launch (`<game>.viper`): native 1440p is only known for the
     // unpatched retail exe. Keep the F1 menu file in 1080p class so the runner
     // never rejects the patched build; all DLSS/FG/pacer/speed settings remain.
-    if s.viper_mods {
+    // The dedicated VIper-aware runner is patched to accept the modded exe at
+    // 1440p, so it must keep the Series X profile instead of the 1080p guard.
+    let viper_aware = runner_path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .contains("victory-nvidia-viper");
+    if s.viper_mods && !viper_aware {
         set_kv("VICTORY_NATIVE_1440P", "0".into());
         set_kv("VICTORY_MENU_RES", "1080".into());
         set_kv("VICTORY_OUTPUT", "1920x1080".into());
         set_kv("VICTORY_MENU_CONSOLE", "series-s".into());
+    } else if viper_aware {
+        set_kv("VICTORY_MENU_CONSOLE", s.console_model.clone());
+        set_kv("VICTORY_NATIVE_1440P", "1".into());
+        set_kv("VICTORY_MENU_RES", "1440".into());
+        set_kv("VICTORY_OUTPUT", "2560x1440".into());
     }
 
     let mut out = String::new();
@@ -943,6 +966,26 @@ pub fn sync_to_victory_settings(s: &Settings, runner_path: &Path) -> Result<(), 
         let _ = fs::write(&home_tmp, &out).and_then(|_| fs::rename(&home_tmp, &home_path));
     }
     Ok(())
+}
+
+/// Rewrites `victory-settings.txt` beside every discovered Victory-family runner
+/// so an upgrading v1 user cannot get stale 24 FPS / 41667 us values back.
+pub fn sync_all_victory_settings(s: &Settings) -> usize {
+    let base = Settings::app_dir().join("runners");
+    let Ok(rd) = fs::read_dir(&base) else { return 0 };
+    let mut synced = 0usize;
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() { continue; }
+        let exe = dir.join("victory.exe");
+        if !exe.is_file() { continue; }
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !name.to_ascii_lowercase().contains("victory") { continue; }
+        if sync_to_victory_settings(s, &exe).is_ok() {
+            synced += 1;
+        }
+    }
+    synced
 }
 
 pub fn probe_runner_capabilities(exe_path: &Path) -> RunnerCapabilities {

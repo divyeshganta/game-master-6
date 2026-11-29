@@ -1,11 +1,11 @@
 use std::ffi::c_int;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::builder;
-use crate::config::Settings;
+use crate::config::{Settings, APP_VERSION};
 use crate::saves::{self, ModItem};
 use crate::telemetry::{self, LogComparison, RunnerBenchSummary, SessionRecord};
 use crate::diagnostics::{
@@ -18,7 +18,7 @@ use crate::monitor::{self, ProcessStats};
 use crate::portwatch::{self, PortWatchSnapshot};
 use crate::runners::{cache_dir_for, clean_junk_binaries, delete_runner, discover_runners, rollback_runner, runner_slug, runners_dir, seed_isolated_cache_from_global, DiscoveredRunner};
 use crate::render::{
-    paint, Fonts, LogoSurface, RenderContext, StatusKind, Target, LOG_LEVELS, SHADER_PRESETS,
+    clamp_market_scroll, compute_mods_layout, paint, Fonts, LogoSurface, RenderContext, StatusKind, Target, LOG_LEVELS, SHADER_PRESETS,
     TUNING_SCROLL_STEP, tuning_max_scroll,
 };
 use crate::win32::*;
@@ -83,6 +83,8 @@ struct AppState {
     shader_census: ShaderCensus,
     census_rx: Option<Receiver<Result<ShaderCensus, String>>>,
     last_crash: Option<(String, String, PathBuf)>,
+    /// Reason shown in the slim crash auto-recovery banner (non-modal).
+    recovery: Option<String>,
     /// Exact warning text the user dismissed, so a new warning reappears.
     dismissed_warning: Option<String>,
     adv_collapsed: [bool; 6],
@@ -108,6 +110,12 @@ struct AppState {
     viper_update: Option<Result<crate::viper::ReleaseInfo, String>>,
     viper_install_rx: Option<Receiver<Result<(), String>>>,
     viper_status: String,
+    mods_sub: usize,
+    mod_shields: Vec<crate::gateshield::ShieldReport>,
+    suite_mods: Vec<crate::first_party::SuiteModule>,
+    suite_status: String,
+    market_scroll: usize,
+    repatch_needed: bool,
     viper_update_ready: bool,
 }
 
@@ -361,6 +369,10 @@ fn game_mods(game_dir: &str) -> Vec<saves::ModItem> {
         .collect()
 }
 
+fn scan_mod_shields(mods: &[saves::ModItem]) -> Vec<crate::gateshield::ShieldReport> {
+    mods.iter().map(|m| crate::gateshield::scan_mod_file(&m.path)).collect()
+}
+
 unsafe fn state(hwnd: HWND) -> &'static mut AppState {
     &mut *state_ptr(hwnd)
 }
@@ -393,7 +405,7 @@ unsafe fn show_msg(hwnd: HWND, body: &str, title: &str, flags: UINT) -> c_int {
     MessageBoxW(hwnd, b.as_ptr(), t.as_ptr(), flags)
 }
 
-/// v1.9.2 fresh-PC guard used by both LAUNCH and PREPARE CACHE.
+/// Fresh-PC guard used by both LAUNCH and PREPARE CACHE.
 /// Auto-selects an installed runner when the active binary is missing; otherwise redirects
 /// to the RUNNERS tab with a clear status prompt (never spawns a missing exe).
 unsafe fn ensure_runner_or_redirect(st: &mut AppState, hwnd: HWND) -> bool {
@@ -413,6 +425,25 @@ unsafe fn ensure_runner_or_redirect(st: &mut AppState, hwnd: HWND) -> bool {
             redraw(hwnd);
             false
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchBackup {
+    None,
+    Regular,
+    AutoPremod,
+}
+
+/// Exactly ONE save backup per launch. Previously a modded launch created both
+/// `auto-premod-*.zip` and `saves-*.zip` in the same second.
+fn launch_backup(s: &Settings) -> LaunchBackup {
+    if s.viper_mods && s.auto_backup_before_mods {
+        LaunchBackup::AutoPremod
+    } else if s.auto_backup_saves {
+        LaunchBackup::Regular
+    } else {
+        LaunchBackup::None
     }
 }
 
@@ -442,44 +473,48 @@ unsafe fn handle_launch_or_stop(hwnd: HWND) {
     if !ensure_runner_or_redirect(st, hwnd) {
         return;
     }
-    if st.settings.auto_backup_saves {
-        let _ = saves::backup_saves();
-        st.backup_count = saves::count_backups();
-    }
-    // Modded launch: snapshot the save vault on a background worker (never the UI thread).
-    if st.settings.viper_mods && st.settings.auto_backup_before_mods {
-        std::thread::Builder::new()
-            .name("gm-premod-backup".into())
-            .spawn(|| match crate::saves::auto_backup_before_mods() {
-                Ok(p) => crate::viper::log_launch_failure(&format!("auto-premod backup: {}", p.display())),
-                Err(e) => crate::viper::log_launch_failure(&format!("auto-premod backup failed: {e}")),
-            })
-            .ok();
+    // ONE backup per launch: modded launches use the auto-premod snapshot only;
+    // every other launch uses the regular saves-* snapshot. Never both.
+    match launch_backup(&st.settings) {
+        LaunchBackup::Regular => {
+            let _ = saves::backup_saves();
+            st.backup_count = saves::count_backups();
+        }
+        LaunchBackup::AutoPremod => {
+            // Snapshot the save vault on a background worker (never the UI thread).
+            std::thread::Builder::new()
+                .name("gm-premod-backup".into())
+                .spawn(|| match crate::saves::auto_backup_before_mods() {
+                    Ok(p) => crate::viper::log_launch_failure(&format!("auto-premod backup: {}", p.display())),
+                    Err(e) => crate::viper::log_launch_failure(&format!("auto-premod backup failed: {e}")),
+                })
+                .ok();
+        }
+        LaunchBackup::None => {}
     }
     // AUTO (THIS PC): resolve NVIDIA generation + VRAM tiering before launch.
     if st.settings.active_preset.eq_ignore_ascii_case("auto") || st.settings.active_preset.is_empty() {
-        let msg = crate::presets::apply_adaptive_preset(&mut st.settings, crate::presets::PresetKind::Auto, &st.sys);
-        // Persist the resolved AUTO settings so UI pills reflect the GPU tier immediately.
-        st.save_settings(&msg);
+        let _ = crate::presets::apply_adaptive_preset(&mut st.settings, crate::presets::PresetKind::Auto, &st.sys);
     }
     match launcher::start(&st.settings, &st.sys) {
         Ok(sess) => {
             st.last_crash = None;
+            st.recovery = None;
             st.status_text = "RUNNING".into();
             st.status_kind = StatusKind::Running;
-            st.log_lines = vec![format!("Started Game runner -> {}", sess.log_path.display())];
+            st.log_lines = vec![format!("Started EDITION VI runner -> {}", sess.log_path.display())];
             st.log_scroll = 0;
             st.session = Some(sess);
             st.recent_logs = list_recent_logs(12);
             st.selected_log = 0;
-            st.set_toast("Launched Title");
+            st.set_toast("Launched EDITION VI");
             st.fps_history.clear();
             if st.settings.hud_overlay {
                 if let Some(ref mut hud) = st.hud {
                     hud.set_mode(st.settings.hud_mode);
                     hud.set_corner(st.settings.hud_corner);
                     let rname = st.settings.resolved_runner().file_name().and_then(|s| s.to_str()).unwrap_or("runner").to_string();
-                    hud.update(&format!("Title · {rname} · STARTING..."), rgb(0, 240, 255));
+                    hud.update(&format!("EDITION VI · {rname} · STARTING..."), rgb(0, 240, 255));
                 }
             }
             KillTimer(hwnd, TIMER_ID);
@@ -491,7 +526,47 @@ unsafe fn handle_launch_or_stop(hwnd: HWND) {
         Err(e) => {
             st.status_text = "LAUNCH BLOCKED".into();
             st.status_kind = StatusKind::Error;
-            show_msg(hwnd, &e, "Cannot Launch Game", MB_ICONWARNING | MB_OK);
+            show_msg(hwnd, &e, "Cannot Launch EDITION VI", MB_ICONWARNING | MB_OK);
+        }
+    }
+    redraw(hwnd);
+}
+
+/// Crash auto-recovery button: stock runner + 1080p guard, mods off.
+/// Deliberately does NOT back up saves, apply/save a preset, or write the
+/// runner's `victory-settings.txt` profile — the user's saved state is untouched.
+unsafe fn handle_safe_launch(hwnd: HWND) {
+    let st = state(hwnd);
+    if st.session.is_some() {
+        return;
+    }
+    st.recovery = None;
+    if !ensure_runner_or_redirect(st, hwnd) {
+        return;
+    }
+    match launcher::start_safe(&st.settings, &st.sys) {
+        Ok(sess) => {
+            st.last_crash = None;
+            st.status_text = "SAFE RUNNING".into();
+            st.status_kind = StatusKind::Running;
+            st.log_lines = vec![format!("Started stock runner (1080p, no mods) -> {}", sess.log_path.display())];
+            st.log_scroll = 0;
+            st.session = Some(sess);
+            st.recent_logs = list_recent_logs(12);
+            st.selected_log = 0;
+            st.set_toast("Safe launch: stock runner · 1080p · profile unchanged");
+            st.fps_history.clear();
+            KillTimer(hwnd, TIMER_ID);
+            SetTimer(hwnd, TIMER_ID, 500, None);
+            if st.settings.zero_overhead {
+                ShowWindow(hwnd, SW_MINIMIZE);
+            }
+        }
+        Err(e) => {
+            st.status_text = "SAFE LAUNCH BLOCKED".into();
+            st.status_kind = StatusKind::Error;
+            st.set_toast(&e);
+            crate::viper::log_launch_failure(&format!("SAFE LAUNCH: {e}"));
         }
     }
     redraw(hwnd);
@@ -532,7 +607,7 @@ unsafe fn handle_prepare(hwnd: HWND) {
 
     match launcher::prepare(&st.settings, st.sys.recommended_jobs()) {
         Ok(sess) => {
-            // v1.9.2: a successful cache preparation invalidates any stale crash card.
+            // A successful cache preparation invalidates any stale crash card.
             st.last_crash = None;
             st.settings.last_prepared_runner_sig = st.settings.runner_signature();
             let _ = st.settings.save();
@@ -552,6 +627,19 @@ unsafe fn handle_prepare(hwnd: HWND) {
         }
     }
     redraw(hwnd);
+}
+
+/// Page size used by both the wheel and the ◀ / ▶ buttons. Mirrors the paint
+/// content rect for the MODS tab (dock height 38, 12px bottom inset).
+unsafe fn mods_page_size(hwnd: HWND) -> usize {
+    let mut cr = RECT::default();
+    GetClientRect(hwnd, &mut cr);
+    let r = RECT::new(126, 84, cr.right - 16, cr.bottom - 64);
+    compute_mods_layout(r, 0).mod_rows.len().max(1)
+}
+
+fn current_mods_count(st: &AppState) -> usize {
+    if st.mods_sub == 0 { st.mods.len() } else { st.suite_mods.len() }
 }
 
 unsafe fn handle_click(hwnd: HWND, target: Target) {
@@ -585,6 +673,11 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             redraw(hwnd);
         }
         Target::LaunchOrStop => handle_launch_or_stop(hwnd),
+        Target::SafeLaunch => handle_safe_launch(hwnd),
+        Target::DismissRecovery => {
+            st.recovery = None;
+            redraw(hwnd);
+        }
         Target::Prepare => handle_prepare(hwnd),
         Target::Rescan => {
             st.refresh_diagnostics(true);
@@ -1381,7 +1474,8 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
         }
         Target::OpenReleasesPage => {
             if !st.settings.offline_mode {
-                open_path(hwnd, std::path::Path::new("https://github.com/gamemaster/game-master-6/releases"));
+                let url = format!("https://github.com/{}/releases", crate::update_check::self_releases_repo());
+                open_path(hwnd, std::path::Path::new(&url));
             }
         }
         Target::OpenSessionsCsv => {
@@ -1562,7 +1656,7 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             st.log_scroll = 0;
             redraw(hwnd);
         }
-        Target::CopyLogmil => {
+        Target::CopyTail => {
             let start = st.log_lines.len().saturating_sub(80);
             let snippet = st.log_lines[start..].join("\n");
             if copy_to_clipboard(hwnd, &snippet) {
@@ -1668,7 +1762,6 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             redraw(hwnd);
         }
         Target::RestoreLatestSave => {
-
             if let Some((name, _)) = saves::latest_backup() {
                 let ans = show_msg(
                     hwnd,
@@ -1732,7 +1825,7 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
         }
         Target::CycleAbExperiment => {
             let lbl = st.settings.cycle_ab_experiment();
-            st.save_settings(&format!("Live victory {lbl}"));
+            st.save_settings(&format!("Live ALT {lbl}"));
             redraw(hwnd);
         }
         Target::SafeBootRollback => {
@@ -1822,13 +1915,13 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             }
         }
         Target::CaptureScreenshot => {
-            let cap = crate::diagnostics::captures_dir().join(format!("Game-{}.bmp", local_timestamp_filename()));
+            let cap = crate::diagnostics::captures_dir().join(format!("GM6-{}.bmp", local_timestamp_filename()));
             match capture_screen_bmp(&cap) {
                 Ok(()) => {
                     st.set_toast(format!("Screenshot saved: captures\\{}", cap.file_name().unwrap_or_default().to_string_lossy()));
                     if let Some(ref mut hud) = st.hud {
                         if st.settings.hud_overlay && st.session.is_some() {
-                            hud.update("Title · SCREENSHOT SAVED (captures\\)", rgb(34, 211, 138));
+                            hud.update("EDITION VI · SCREENSHOT SAVED (captures\\)", rgb(34, 211, 138));
                         }
                     }
                 }
@@ -1837,7 +1930,7 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             redraw(hwnd);
         }
         Target::CreateDesktopShortcut => {
-            let exe = std::env::current_exe().unwrap_or_else(|_| Settings::app_dir().join("GameMaster6.exe"));
+            let exe = std::env::current_exe().unwrap_or_else(|_| Settings::app_dir().join("Game Master.exe"));
             let ico = Settings::app_dir().join("logo.ico");
             match create_desktop_shortcut(&exe, &ico) {
                 Ok(lnk) => {
@@ -1875,19 +1968,34 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             redraw(hwnd);
         }
         Target::CycleFramePacer => {
-            st.settings.frame_pacer = match st.settings.frame_pacer {
-                24 => 30,
-                30 => 36,
-                36 => 0,
-                _ => 24,
-            };
+            // PLAY quick cycle: UNCAPPED / 30 / 24 only (never a silent 24 FPS default).
+            st.settings.cycle_frame_pacer_quick();
             let (fps, us) = launcher::frame_pacer_env(st.settings.frame_pacer);
             let label = if fps == 1000 {
-                "Frame Pacer: OFF (uncapped, 1000/1000)".to_string()
+                "Frame Pacer: UNCAPPED (1000/1000)".to_string()
             } else {
-                format!("Frame Pacer: {fps} FPS (~{} FG) · interval {us}us", fps * 2)
+                format!("Frame Pacer: {fps} FPS · interval {us}us")
             };
             st.save_settings(&label);
+            redraw(hwnd);
+        }
+        Target::CycleFrameGenQuick => {
+            let x = st.settings.cycle_framegen_quick();
+            st.save_settings(&format!("Frame Generation: {x}x"));
+            redraw(hwnd);
+        }
+        Target::TogglePlayResolution => {
+            let lbl = st.settings.toggle_play_resolution();
+            st.save_settings(&format!("Resolution preference: {lbl}"));
+            redraw(hwnd);
+        }
+        Target::ToggleMapReticleFix => {
+            st.settings.map_reticle_fix = !st.settings.map_reticle_fix;
+            st.save_settings(if st.settings.map_reticle_fix {
+                "Map reticle fix enabled for the patched runner."
+            } else {
+                "Default UI viewport restored for the patched runner."
+            });
             redraw(hwnd);
         }
         Target::MemoryStackToggle => {
@@ -2202,7 +2310,7 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             if std::path::Path::new(&st.settings.exe).is_file() && rpath.is_file() {
                 handle_prepare(hwnd);
             } else {
-                st.set_toast("Runner & DLSS configured! Browse/drop your game_native_master.exe to warm shaders.");
+                st.set_toast("Runner & DLSS configured! Browse/drop your game_title_master.exe to warm shaders.");
             }
             redraw(hwnd);
         }
@@ -2354,6 +2462,7 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             match crate::viper::repatch(&exe) {
                 Ok(_) => {
                     st.viper_status = "Mods re-linked into the modded copy".into();
+                    st.repatch_needed = false;
                     st.set_toast("VIper re-patch complete");
                 }
                 Err(e) => {
@@ -2374,12 +2483,100 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             let mods = crate::viper::scan_mods(std::path::Path::new(&st.settings.game_dir));
             if let Some(m) = mods.get(idx) {
                 let name = m.name.clone();
+                if !m.enabled {
+                    let report = crate::gateshield::scan_mod_file(&m.path);
+                    if matches!(report.verdict, crate::gateshield::ShieldVerdict::BlockedSecurity | crate::gateshield::ShieldVerdict::BrokenAbi) {
+                        st.set_toast(format!("GateShield blocked {name}: {}", report.summary));
+                        st.mod_shields = scan_mod_shields(&st.mods);
+                        redraw(hwnd);
+                        return;
+                    }
+                }
                 match crate::viper::toggle_mod(m) {
                     Ok(_) => st.set_toast(format!("Toggled mod: {name}")),
                     Err(e) => st.set_toast(e),
                 }
                 st.mods = game_mods(&st.settings.game_dir);
+                st.mod_shields = scan_mod_shields(&st.mods);
                 st.mod_count = st.mods.len();
+                redraw(hwnd);
+            }
+        }
+        Target::ModsSubTab(sub) => {
+            st.mods_sub = sub.min(1);
+            st.market_scroll = 0;
+            redraw(hwnd);
+        }
+        Target::GateShieldRescan => {
+            st.mods = game_mods(&st.settings.game_dir);
+            st.mod_shields = scan_mod_shields(&st.mods);
+            st.mod_count = st.mods.len();
+            let bad = st.mod_shields.iter().filter(|s| matches!(s.verdict, crate::gateshield::ShieldVerdict::BlockedSecurity | crate::gateshield::ShieldVerdict::BrokenAbi)).count();
+            st.set_toast(if bad == 0 {
+                format!("GateShield: all {} mod(s) passed", st.mods.len())
+            } else {
+                format!("GateShield flagged {bad} blocked/broken mod(s)")
+            });
+            redraw(hwnd);
+        }
+        Target::GateShieldRemoveMod(idx) => {
+            if let Some(m) = st.mods.get(idx) {
+                let name = m.name.clone();
+                match crate::gateshield::quarantine_mod(&m.path) {
+                    Ok(_) => st.set_toast(format!(r"Quarantined {name} -> mods\_quarantine")),
+                    Err(e) => st.set_toast(e),
+                }
+                st.mods = game_mods(&st.settings.game_dir);
+                st.mod_shields = scan_mod_shields(&st.mods);
+                st.mod_count = st.mods.len();
+                redraw(hwnd);
+            }
+        }
+        Target::SuitePagePrev => {
+            let page = mods_page_size(hwnd);
+            let count = current_mods_count(st);
+            st.market_scroll = clamp_market_scroll(st.market_scroll.saturating_sub(page), count, page);
+            redraw(hwnd);
+        }
+        Target::SuitePageNext => {
+            let page = mods_page_size(hwnd);
+            let count = current_mods_count(st);
+            st.market_scroll = clamp_market_scroll(st.market_scroll.saturating_add(page), count, page);
+            redraw(hwnd);
+        }
+        Target::SuiteToggle(idx) => {
+            if let Some(module) = st.suite_mods.get(idx).copied() {
+                let mods_dir = crate::viper::mods_dir(Path::new(&st.settings.game_dir));
+                let Some((enabled, report)) = crate::first_party::module_report(&mods_dir, &module) else {
+                    st.set_toast(format!("{}: module file is not in the local mods folder", module.name));
+                    st.suite_status = "First-party files only - nothing is downloaded".into();
+                    redraw(hwnd);
+                    return;
+                };
+                match crate::first_party::gate_verdict(&report) {
+                    Ok(_badge) => {
+                        match crate::first_party::set_enabled(&mods_dir, &module, !enabled) {
+                            Ok(_) => {
+                                let action = if enabled { "disabled" } else { "enabled" };
+                                st.set_toast(format!("{} {}", module.name, action));
+                                st.suite_status = format!("{} {}", module.name, action);
+                                st.mods = game_mods(&st.settings.game_dir);
+                                st.mod_shields = scan_mod_shields(&st.mods);
+                                st.mod_count = st.mods.len();
+                                st.repatch_needed = true;
+                            }
+                            Err(e) => {
+                                st.set_toast(e.clone());
+                                st.suite_status = e;
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        st.set_toast(reason.clone());
+                        st.suite_status = reason;
+                        st.mod_shields = scan_mod_shields(&st.mods);
+                    }
+                }
                 redraw(hwnd);
             }
         }
@@ -2501,7 +2698,8 @@ unsafe fn on_timer(hwnd: HWND) {
                 st.gpu_rx = None;
                 if st.is_first_run || st.settings.active_preset.eq_ignore_ascii_case("auto") {
                     st.is_first_run = false;
-                    // v1.9.2: startup AUTO must resolve the hardware tier, not downgrade to BALANCED.
+                    // Fresh installs: AUTO (THIS PC) immediately applies hardware-adaptive preset.
+                    // On hybrid RTX 50 laptops this resolves SERIES-X / 2560x1440 / DLSS BAL / FG 2X / 85%.
                     let _ = crate::presets::apply_adaptive_preset(
                         &mut st.settings,
                         crate::presets::PresetKind::Auto,
@@ -2579,7 +2777,7 @@ unsafe fn on_timer(hwnd: HWND) {
                     sess.window_closed_at = None;
                     if !sess.window_branded {
                         let ico = Settings::app_dir().join("logo.ico");
-                        if unsafe { brand_runner_window(pid, "GAME MASTER", &ico, true) } {
+                        if unsafe { brand_runner_window(pid, "Game Master 6", &ico, true) } {
                             sess.window_branded = true;
                         }
                     }
@@ -2666,7 +2864,7 @@ unsafe fn on_timer(hwnd: HWND) {
                     let secs = sess.started_at.elapsed().as_secs();
                     let ram_str = if ws_gb > 0.01 { format!("{ws_gb:.1}G") } else { "-".into() };
                     hud.update(
-                        &format!("Title · {} {:02}:{:02} · RAM {ram_str}", sess.kind.label(), secs / 60, secs % 60),
+                        &format!("EDITION VI · {} {:02}:{:02} · RAM {ram_str}", sess.kind.label(), secs / 60, secs % 60),
                         rgb(0, 240, 255),
                     );
                 }
@@ -2761,6 +2959,14 @@ unsafe fn on_timer(hwnd: HWND) {
                 st.playtime_label = format!("PLAYTIME {} ({} RUNS)", telemetry::format_playtime(p_secs), p_cnt);
                 if st.audit.shader_cache_ready {
                     st.start_shader_census_bg();
+                }
+                if fin.kind == ProcessKind::Game
+                    && launcher::is_early_crash(fin.exit_code, fin.elapsed_secs, fin.log_bytes, fin.saw_frames)
+                {
+                    st.recovery = Some(format!(
+                        "Session ended in {}s — retry with mods off on the stock runner.",
+                        fin.elapsed_secs
+                    ));
                 }
                 if fin.kind == ProcessKind::Game {
                     crate::guardian::record_known_good_if_stable(fin.elapsed_secs, fin.exit_code);
@@ -2937,6 +3143,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                                 shader_census: ShaderCensus { translated: 0, total: 0, refused: 0, summary: "Active runner ready. Click RUN CENSUS to scan the local shader archive.".into() },
                 census_rx: None,
                 last_crash: None,
+                recovery: None,
                 dismissed_warning: None,
                 adv_collapsed: [false, false, false, false, false, true],
                 system_tip: (false, String::new()),
@@ -2962,7 +3169,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 viper_install_rx: None,
                 viper_status: String::new(),
                 viper_update_ready: false,
+                mods_sub: 0,
+                mod_shields: Vec::new(),
+                suite_mods: crate::first_party::catalog(),
+                suite_status: String::new(),
+                market_scroll: 0,
+                repatch_needed: false,
             });
+            st.mod_shields = scan_mod_shields(&st.mods);
             let rp = st.settings.resolved_runner();
             let _ = crate::runners::sync_from_victory_settings(&mut st.settings, &rp);
             if st.settings.active_preset.eq_ignore_ascii_case("custom") {
@@ -3065,6 +3279,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                                 shader_census: &st.shader_census,
                 census_running: st.census_rx.is_some(),
                 last_crash: st.last_crash.as_ref(),
+                recovery: st.recovery.as_deref(),
                 dismissed_warning: st.dismissed_warning.as_deref(),
                 adv_collapsed: st.adv_collapsed,
                 system_tip: &st.system_tip,
@@ -3081,6 +3296,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 viper_panel: st.viper_panel,
                 viper_status: &st.viper_status,
                 viper_update_ready: st.viper_update_ready,
+                mods_sub: st.mods_sub,
+                mod_shields: &st.mod_shields,
+                suite_mods: &st.suite_mods,
+                suite_status: &st.suite_status,
+                market_scroll: st.market_scroll,
+                repatch_needed: st.repatch_needed,
                 diag_sub: st.diag_sub,
                 settings_sub: st.settings_sub,
                 update_available: st.update_available,
@@ -3153,6 +3374,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 } else {
                     st.log_scroll = st.log_scroll.saturating_sub(4);
                 }
+                redraw(hwnd);
+            } else if st.view == 1 {
+                // MODS: wheel pages through installed mods / first-party suite modules.
+                let page = mods_page_size(hwnd).max(1);
+                let count = current_mods_count(st);
+                st.market_scroll = if delta > 0 {
+                    clamp_market_scroll(st.market_scroll.saturating_sub(page), count, page)
+                } else {
+                    clamp_market_scroll(st.market_scroll.saturating_add(page), count, page)
+                };
                 redraw(hwnd);
             } else if st.view == 2 {
                 let mut cr = RECT::default();
@@ -3232,7 +3463,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             if st.session.is_some() {
                 let ans = show_msg(
                     hwnd,
-                    "A runner session is still active. Closing GameMaster6 will stop it.\n\nClose anyway?",
+                    "A runner session is still active. Closing Game Master will stop it.\n\nClose anyway?",
                     "Active Session",
                     MB_ICONWARNING | MB_YESNO,
                 );
@@ -3322,13 +3553,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
 
 pub fn run() {
     std::panic::set_hook(Box::new(|info| {
-        let text = format!("GameMaster6 v1.9.2 error:\n\n{info}");
+        let text = format!("Game Master v{APP_VERSION} error:\n\n{info}");
         let dir = Settings::app_dir().join("logs");
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("crash.txt"), &text);
         unsafe {
             let a = wide(&text);
-            let b = wide("Game - GameMaster6");
+            let b = wide("EDITION VI - Game Master");
             MessageBoxW(std::ptr::null_mut(), a.as_ptr(), b.as_ptr(), MB_ICONERROR | MB_OK);
         }
     }));
@@ -3355,7 +3586,7 @@ pub fn run() {
         }
 
         let class = wide("GameMasterViceV2Class");
-        let title = wide("GameMaster6 v1.9.2");
+        let title = wide(&format!("Game Master v{APP_VERSION}"));
         let hinst = GetModuleHandleW(std::ptr::null());
         let wc = WNDCLASSEXW {
             cb_size: std::mem::size_of::<WNDCLASSEXW>() as UINT,
@@ -3401,8 +3632,8 @@ pub fn run() {
             std::ptr::null_mut(),
         );
         if hwnd.is_null() {
-            let a = wide("Could not create the GameMaster6 window.");
-            let b = wide("Game - GameMaster6");
+            let a = wide("Could not create the Game Master window.");
+            let b = wide("EDITION VI - Game Master");
             MessageBoxW(std::ptr::null_mut(), a.as_ptr(), b.as_ptr(), MB_ICONERROR | MB_OK);
             CoUninitialize();
             return;
@@ -3418,6 +3649,25 @@ pub fn run() {
             DispatchMessageW(&msg);
         }
         CoUninitialize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{launch_backup, LaunchBackup};
+    use crate::config::Settings;
+
+    #[test]
+    fn launch_creates_exactly_one_backup() {
+        let mut s = Settings::default();
+        // Default: regular saves-* snapshot, not the mod snapshot.
+        assert_eq!(launch_backup(&s), LaunchBackup::Regular);
+        s.viper_mods = true;
+        assert_eq!(launch_backup(&s), LaunchBackup::AutoPremod, "modded launch must not also create saves-*");
+        s.auto_backup_before_mods = false;
+        assert_eq!(launch_backup(&s), LaunchBackup::Regular);
+        s.auto_backup_saves = false;
+        assert_eq!(launch_backup(&s), LaunchBackup::None);
     }
 }
 
@@ -3528,6 +3778,7 @@ unsafe fn dump_ui_tabs(out_dir: &std::path::Path) {
                         shader_census: &shader_census,
             census_running: false,
             last_crash: None,
+            recovery: None,
             dismissed_warning: None,
             adv_collapsed: [false, false, false, false, false, true],
             system_tip: &(false, String::new()),
@@ -3544,6 +3795,12 @@ unsafe fn dump_ui_tabs(out_dir: &std::path::Path) {
             viper_panel: false,
             viper_status: "",
             viper_update_ready: false,
+            mods_sub: 0,
+            mod_shields: &[],
+            suite_mods: &[],
+            suite_status: "",
+            market_scroll: 0,
+            repatch_needed: false,
             diag_sub: 0,
             settings_sub: 0,
             update_available: false,

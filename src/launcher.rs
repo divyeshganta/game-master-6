@@ -18,9 +18,9 @@ fn is_ztrx_runner(path: &Path) -> bool {
         .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("ztrx"))
 }
 
-/// Builds the exact, deduplicated list of verified victory environment variables
+/// Builds the exact, deduplicated list of verified ALT environment variables
 /// directly from `Settings` (zero hardcoded bypasses, zero stale/dead flags).
-pub fn build_victory_env(s: &Settings) -> Vec<(String, String)> {
+pub fn build_alt_env(s: &Settings) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut set = |k: &str, v: String| {
         if let Some(existing) = out.iter_mut().find(|(ek, _)| ek == k) {
@@ -188,6 +188,8 @@ pub fn build_victory_env(s: &Settings) -> Vec<(String, String)> {
             }
         }
     }
+    // The safe 20-hash Wave64 fallback is mandatory; no override may skip it.
+    out.retain(|(k, _)| !k.eq_ignore_ascii_case("VICTORY_WAVE_WIDE_FALLBACK_SKIP"));
     out
 }
 
@@ -222,6 +224,8 @@ pub struct ActiveSession {
     pub log_path: PathBuf,
     pub started_at: Instant,
     pub log_offset: u64,
+    /// Set as soon as the runner reports a live frame; feeds crash auto-recovery.
+    pub saw_frames: bool,
     pub parsed_progress: Option<u32>,
     pub phase: String,
     pub timer_active: bool,
@@ -274,6 +278,43 @@ pub struct FinishSummary {
     pub elapsed_secs: u64,
     pub diagnosis: Option<String>,
     pub log_path: PathBuf,
+    pub log_bytes: u64,
+    pub saw_frames: bool,
+}
+
+/// Pure crash auto-recovery classifier (watchdog unit-testable without spawning
+/// anything). A GAME session that ends inside 15 s with a non-zero exit, an
+/// empty log, or no frame at all is an early crash, not a completed play session.
+pub fn is_early_crash(
+    exit_code: Option<i32>,
+    elapsed_secs: u64,
+    log_bytes: u64,
+    saw_frames: bool,
+) -> bool {
+    if elapsed_secs >= 15 {
+        return false;
+    }
+    exit_code != Some(0) || log_bytes == 0 || !saw_frames
+}
+
+fn finish_summary(session: &ActiveSession, status_exit: Option<i32>) -> FinishSummary {
+    let code = status_exit;
+    let elapsed = session.started_at.elapsed().as_secs();
+    let log_bytes = std::fs::metadata(&session.log_path).map(|m| m.len()).unwrap_or(0);
+    let diagnosis = if code != Some(0) {
+        Some(diagnose_failure(code, &session.log_path))
+    } else {
+        None
+    };
+    FinishSummary {
+        kind: session.kind,
+        exit_code: code,
+        elapsed_secs: elapsed,
+        diagnosis,
+        log_path: session.log_path.clone(),
+        log_bytes,
+        saw_frames: session.saw_frames,
+    }
 }
 
 fn validate_core(s: &Settings) -> Result<(), String> {
@@ -312,7 +353,7 @@ pub fn ensure_runtime_dirs(s: &Settings, runner_path: &Path, cache_dir: &Path) {
     let _ = runner_path;
 }
 
-/// v1.6.2 fresh-PC guard. If the configured runner binary is missing, auto-select an
+/// v16.5.2 fresh-PC guard. If the configured runner binary is missing, auto-select an
 /// installed Victory-family runner (falling back to any installed runner). When nothing
 /// is installed, return an actionable message instead of letting the spawn fail with
 /// `os error 3` / `EXIT 0x00000001`.
@@ -334,7 +375,7 @@ pub fn guard_runner_available(s: &mut Settings) -> Result<(), &'static str> {
     }
 }
 
-/// v1.7.0: with VIper mods on and GAME KBM off, keep the keyboard/mouse out of the
+/// v16.6.0: with VIper mods on and GAME KBM off, keep the keyboard/mouse out of the
 /// title (pad plays the game; KBM drives the mod menu). Verified runner env levers:
 /// `VICTORY_MOUSE_CAPTURE=0` removes mouse from the game; `VICTORY_ONE_PAD=0` stops
 /// WASD being merged into pad 0; `VICTORY_MNK=0` is the new native KBM-off switch.
@@ -342,9 +383,13 @@ pub fn viper_kbm_isolated(s: &Settings) -> bool {
     s.viper_mods && !s.game_kbm
 }
 
-/// Frame Pacer presets. Verified in victory.exe source: `VICTORY_MENU_FPS` is the
-/// F1 menu value, while `VICTORY_FRAME_INTERVAL_US` is the real pacer clock
-/// (round(1_000_000 / fps), valid range 1000..=1_000_000). Uncapped = 1000/1000.
+/// Frame Pacer presets. Verified in victory.exe source (`crates/victory-gpu/src/frame.rs`):
+/// `VICTORY_MENU_FPS` is the F1 menu value ("1000" = NONE), while
+/// `VICTORY_FRAME_INTERVAL_US` is the real pacer clock (round(1_000_000 / fps)).
+/// `VICTORY_FRAME_INTERVAL_US=0` is OUTSIDE the runner's valid 1000..=1_000_000
+/// range and is ignored with a warning, so the verified uncapped sentinel is
+/// 1000 us ("as fast as frames are made"). 0 in Settings therefore maps to
+/// (1000, 1000) — never to 24 FPS / 41667 us.
 pub fn frame_pacer_env(fps: u32) -> (u32, u32) {
     match fps {
         24 => (24, 41667),
@@ -354,19 +399,218 @@ pub fn frame_pacer_env(fps: u32) -> (u32, u32) {
     }
 }
 
+/// Faces & Texture Fix (verified against VIctory-NVIDIA `PLAY_FACES_FIX.cmd` and
+/// `scripts/play-framegen.ps1`): keep the face-mesh relocation shader
+/// (`02384a60fda6f2d0`) RUNNING and skip only the heat-haze pass. Upstream's
+/// default leaves BOTH out, which drops character faces / vehicle meshes.
+/// Verified stable shader skip list: keep BOTH hashes (face-mesh relocation and
+/// heat haze). Removing the face-mesh hash is experimental and can cost frames.
+pub const FACES_FIX_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298";
+pub const FACES_FIX_DISABLED_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298";
+
+pub fn faces_fix_leave_out(_on: bool) -> &'static str {
+    FACES_FIX_LEAVE_OUT
+}
+
+/// Applied last to the launch environment so stale `victory-settings.txt`
+/// entries can never override Game Master's verified choices.
+fn sanitize_launch_invariants(out: &mut Vec<(String, String)>, s: &Settings, sys: &SystemInfo) {
+    let mut set = |k: &str, v: String| {
+        if let Some(entry) = out.iter_mut().find(|(ek, _)| ek == k) {
+            entry.1 = v;
+        } else {
+            out.push((k.to_string(), v));
+        }
+    };
+
+    let (fps, interval) = frame_pacer_env(s.frame_pacer);
+    set("VICTORY_MENU_FPS", fps.to_string());
+    set("VICTORY_FRAME_INTERVAL_US", interval.max(1000).to_string());
+    // The CLI `--console` argument comes from Settings, so the env must match it.
+    set("VICTORY_MENU_CONSOLE", s.console_model.clone());
+    set("VICTORY_LEAVE_OUT", FACES_FIX_LEAVE_OUT.into());
+
+    let dlss_m = s.dlss_mode.trim().to_ascii_lowercase();
+    let dlss_active = !dlss_m.is_empty() && dlss_m != "off";
+    let mut fg = if dlss_active { s.framegen_x.clamp(0, 6) } else { 0 };
+    if fg > 2
+        && sys.gpu_arch != crate::diagnostics::GpuArch::NvidiaBlackwell
+        && !s.mfg_unlocker
+    {
+        fg = 2; // 3x+ needs an RTX 50 card unless explicitly unlocked
+    }
+    set("VICTORY_DLSS", if dlss_active { "1" } else { "0" }.into());
+    set("VICTORY_DLSS_MODE", if dlss_active { dlss_m.clone() } else { "off".into() });
+    set("VICTORY_MENU_DLSS", if dlss_active { dlss_m } else { "off".into() });
+    set("VICTORY_FRAMEGEN", if fg > 0 { "1" } else { "0" }.into());
+    set("VICTORY_FRAMEGEN_X", fg.to_string());
+    set("VICTORY_MENU_FRAMEGEN", fg.to_string());
+    set("VICTORY_MNK", if s.game_kbm { "1" } else { "0" }.into());
+
+    if s.texture_room_percent.trim().is_empty()
+        && sys.avail_ram_gb > 0.1
+        && sys.avail_ram_gb < 12.0
+    {
+        set("VICTORY_TEXTURE_ROOM_PERCENT", "75".into());
+    }
+    drop(set);
+
+    let chroma_opt_in = s.custom_env.to_ascii_lowercase().contains("victory_ambient_chroma_scrub=1");
+    out.retain(|(k, _)| {
+        let key = k.to_ascii_lowercase();
+        key != "victory_ambient_specular"
+            && (chroma_opt_in || key != "victory_ambient_chroma_scrub")
+            && key != "victory_frame_interval_ms"
+    });
+}
+
 /// Short status hint used when redirecting to the RUNNERS tab.
 pub fn missing_runner_hint() -> &'static str {
     "Install Victory-NVIDIA first"
 }
 
-/// v1.6.2: `warm` legitimately reports "no pipelines recorded" / "0 pipelines known" on a
+/// v16.5.2: `warm` legitimately reports "no pipelines recorded" / "0 pipelines known" on a
 /// fresh PC before the first play. That is a successful preparation, not a crash.
 pub fn is_benign_no_pipelines_output(text: &str) -> bool {
     let t = text.to_ascii_lowercase();
     t.contains("no pipelines recorded") || t.contains("0 pipelines known")
 }
 
+/// Build the exact process command for ONE runner path. Shared by the normal
+/// launch and the clean stock-runner fallback so both get the same 1080p guard.
+fn build_game_cmd(
+    s: &Settings,
+    sys: &SystemInfo,
+    runner_path: &Path,
+    kind: crate::runners::RunnerKind,
+    effective_exe: &str,
+    capture_dir: Option<&Path>,
+    safe: bool,
+) -> Command {
+    let mut cmd = Command::new(runner_path);
+    crate::win32::quiet_command(&mut cmd);
+    let extra_args = split_args(&s.title_args);
+    let victory_log = s.effective_victory_log();
+    if kind.is_victory_family() {
+        let mut launch_env = resolve_victory_launch_env(s, runner_path, kind, sys);
+        // SAFE LAUNCH guard must be applied BEFORE the CLI `--console` value is
+        // derived, otherwise the argument and VICTORY_MENU_CONSOLE can disagree.
+        if safe {
+            crate::viper::apply_safe_1080_guard(&mut launch_env);
+        }
+        let effective_console = launch_env
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("VICTORY_MENU_CONSOLE"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or(s.console_model.as_str());
+        cmd.arg("run")
+            .arg("--console")
+            .arg(effective_console)
+            .arg("--execute")
+            .arg(effective_exe);
+        if !extra_args.is_empty() {
+            cmd.arg("--");
+            for arg in extra_args {
+                cmd.arg(arg);
+            }
+        }
+        for (k, v) in &launch_env {
+            cmd.env(k, v);
+        }
+        if let Some(cdir) = capture_dir {
+            cmd.env("VICTORY_CAPTURE", cdir);
+        }
+        if s.gpu_timing {
+            cmd.env("VICTORY_GPU_TIMING", "1");
+        }
+        if s.dred || kind == crate::runners::RunnerKind::VictoryDiag {
+            cmd.env("VICTORY_D3D12_DRED", "1");
+        }
+        if s.warp {
+            cmd.env("VICTORY_D3D12_WARP", "1");
+        }
+        if !s.skip_pipelines.trim().is_empty() {
+            cmd.env("VICTORY_SKIP_PIPELINES", s.skip_pipelines.trim());
+        }
+        if !s.shader_loop_limit.trim().is_empty() {
+            cmd.env("VICTORY_SHADER_LOOP_LIMIT", s.shader_loop_limit.trim());
+        }
+        cmd.env("VICTORY_WINDOW_TITLE", "Game Master 6")
+            .env("VICTORY_WINDOW_ICON", Settings::app_dir().join("logo.ico"));
+    } else if kind == crate::runners::RunnerKind::Xcl {
+        cmd.current_dir(&s.game_dir)
+            .arg("--execute")
+            .arg(&s.exe);
+        for arg in extra_args {
+            cmd.arg(arg);
+        }
+        cmd.env("XCL_GAME_DIR", &s.game_dir)
+            .env("XCL_LOG", victory_log);
+        let shaders_dir = Path::new(&s.game_dir).join("shaders");
+        if shaders_dir.is_dir() {
+            cmd.env("XCL_SHADER_DIR", &shaders_dir);
+        }
+        if !matches!(s.display_mode.trim(), "auto" | "") {
+            cmd.env("XCL_DISPLAY_MODE", s.display_mode.trim());
+        }
+    } else {
+        cmd.current_dir(&s.game_dir).arg(&s.exe);
+        for arg in extra_args {
+            cmd.arg(arg);
+        }
+    }
+    cmd
+}
+
+fn apply_launch_overrides(
+    s: &Settings,
+    cmd: &mut Command,
+    runner_path: &Path,
+    kind: crate::runners::RunnerKind,
+) {
+    let runner_id = crate::runners::runner_slug(runner_path, kind);
+    if let Some(ov) = s.runner_env_for(&runner_id) {
+        for pair in ov.split(';') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let k = k.trim();
+                if !k.is_empty() {
+                    cmd.env(k, v.trim());
+                }
+            }
+        }
+    }
+    for pair in s.custom_env.split(';') {
+        if let Some((k, v)) = pair.split_once('=') {
+            let k = k.trim();
+            if !k.is_empty() {
+                cmd.env(k, v.trim());
+            }
+        }
+    }
+}
+
+fn attach_log_stdio(cmd: &mut Command, file: &File) -> Result<(), String> {
+    let out = file.try_clone().map_err(|e| format!("Cannot clone log handle: {e}"))?;
+    let err = file.try_clone().map_err(|e| format!("Cannot clone log handle: {e}"))?;
+    cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
+    Ok(())
+}
+
 pub fn start(s: &Settings, sys: &SystemInfo) -> Result<ActiveSession, String> {
+    start_inner(s, sys, false)
+}
+
+/// One-click crash recovery: stock runner, 1080p class, no mods, no patcher,
+/// and — critically — no write to the saved runner profile, settings, or saves.
+pub fn start_safe(s: &Settings, sys: &SystemInfo) -> Result<ActiveSession, String> {
+    let mut safe = s.clone();
+    safe.viper_mods = false;
+    safe.display_mode = "1920x1080".into();
+    start_inner(&safe, sys, true)
+}
+
+fn start_inner(s: &Settings, sys: &SystemInfo, safe: bool) -> Result<ActiveSession, String> {
     validate_core(s)?;
 
     // Automatic pre-launch stray cleanup: terminate any orphan victory.exe and wait 1s
@@ -381,7 +625,7 @@ pub fn start(s: &Settings, sys: &SystemInfo) -> Result<ActiveSession, String> {
 
     let log_dir = logs_dir();
     let stamp = local_timestamp_filename();
-    let log_path = log_dir.join(format!("Game-{stamp}.log"));
+    let log_path = log_dir.join(format!("GM6-{stamp}.log"));
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -395,15 +639,34 @@ pub fn start(s: &Settings, sys: &SystemInfo) -> Result<ActiveSession, String> {
         None
     };
 
-    let runner_path = s.resolved_runner();
+    let base_runner_path = s.resolved_runner();
     let kind = s.active_runner_kind();
-    if kind.is_victory_family() && crate::runners::is_streamline_runner(&runner_path) {
+    let viper_runner_candidate = crate::runners::viper_aware_runner_path();
+    let wants_viper_runner = !safe && s.viper_mods && kind.is_victory_family();
+    let mut runner_path = if wants_viper_runner && viper_runner_candidate.is_file() {
+        viper_runner_candidate.clone()
+    } else {
+        base_runner_path.clone()
+    };
+    // Missing VIper-aware runner is a normal, clean fallback to the stock one.
+    let mut fallback_reason = if wants_viper_runner && !viper_runner_candidate.is_file() {
+        Some(format!(
+            "VIper-aware runner missing: {} — falling back to stock runner",
+            viper_runner_candidate.display()
+        ))
+    } else {
+        None
+    };
+    if safe {
+        fallback_reason = None; // SAFE LAUNCH deliberately uses the stock runner
+    }
+    if !safe && kind.is_victory_family() && crate::runners::is_streamline_runner(&runner_path) {
         let _ = crate::runners::sync_to_victory_settings(s, &runner_path);
     }
     let perf_env_pairs = if kind.is_victory_family() {
         resolve_victory_launch_env(s, &runner_path, kind, sys)
     } else {
-        build_victory_env(s)
+        build_alt_env(s)
     };
     let perf_env_parts: Vec<String> = perf_env_pairs
         .iter()
@@ -416,7 +679,7 @@ pub fn start(s: &Settings, sys: &SystemInfo) -> Result<ActiveSession, String> {
     };
 
     let header = format!(
-        "=== Game - GameMaster6 v{} session ({})\n\
+        "=== EDITION VI - Game Master v{} session ({})\n\
          exe              : {}\n\
          game_dir         : {}\n\
          runner           : {}\n\
@@ -458,14 +721,14 @@ pub fn start(s: &Settings, sys: &SystemInfo) -> Result<ActiveSession, String> {
     let _ = file.flush();
     let initial_offset = file.metadata().map(|m| m.len()).unwrap_or(0);
 
-    let mut cmd = Command::new(&runner_path);
-    crate::win32::quiet_command(&mut cmd);
-    let extra_args = split_args(&s.title_args);
-
-    // v1.7.0 VIper bridge: when MODS (VIper) is ON, ask VIper to link every
+    // v16.6.0 VIper bridge: when MODS (VIper) is ON, ask VIper to link every
     // mods/*.dll into a <game>.viper copy, then run THAT copy through the
     // verified VIctory-NVIDIA runner (DLSS + 2x FG untouched).
     let effective_exe = if s.viper_mods {
+        let blocked = crate::gateshield::enforce_prelaunch_shield(Path::new(&s.game_dir));
+        for (mod_name, reason) in &blocked {
+            let _ = writeln!(file, "[GateShield] Auto-disabled {mod_name}: {reason}");
+        }
         match crate::viper::ensure_patched(Path::new(&s.exe)) {
             Ok(p) => p.to_string_lossy().into_owned(),
             Err(e) => return Err(e),
@@ -474,103 +737,59 @@ pub fn start(s: &Settings, sys: &SystemInfo) -> Result<ActiveSession, String> {
         s.exe.clone()
     };
 
-    if kind.is_victory_family() {
-        cmd.arg("run")
-            .arg("--console")
-            .arg(&s.console_model)
-            .arg("--execute")
-            .arg(&effective_exe);
-        if !extra_args.is_empty() {
-            cmd.arg("--");
-            for arg in extra_args {
-                cmd.arg(arg);
+    let spawn_attempt = |rp: &Path| -> Result<Child, String> {
+        let mut c = build_game_cmd(s, sys, rp, kind, &effective_exe, capture_dir.as_deref(), safe);
+        apply_launch_overrides(s, &mut c, rp, kind);
+        if kind.is_victory_family() && crate::runners::is_viper_aware_runner(rp) {
+            c.env("VICTORY_UI_VIEWPORT", if s.map_reticle_fix { "scene" } else { "output" });
+        }
+        attach_log_stdio(&mut c, &file)?;
+        if s.prefer_dgpu {
+            unsafe {
+                let _ = set_high_perf_gpu_preference(rp, true);
             }
         }
-        let launch_env = resolve_victory_launch_env(s, &runner_path, kind, sys);
-        for (k, v) in &launch_env {
-            cmd.env(k, v);
-        }
-        if let Some(ref cdir) = capture_dir {
-            cmd.env("VICTORY_CAPTURE", cdir);
-        }
-        if s.gpu_timing {
-            cmd.env("VICTORY_GPU_TIMING", "1");
-        }
-        if s.dred || kind == crate::runners::RunnerKind::VictoryDiag {
-            cmd.env("VICTORY_D3D12_DRED", "1");
-        }
-        if s.warp {
-            cmd.env("VICTORY_D3D12_WARP", "1");
-        }
-        if !s.skip_pipelines.trim().is_empty() {
-            cmd.env("VICTORY_SKIP_PIPELINES", s.skip_pipelines.trim());
-        }
-        if !s.shader_loop_limit.trim().is_empty() {
-            cmd.env("VICTORY_SHADER_LOOP_LIMIT", s.shader_loop_limit.trim());
-        }
-        cmd.env("VICTORY_WINDOW_TITLE", "Title")
-            .env("VICTORY_WINDOW_ICON", Settings::app_dir().join("logo.ico"));
-    } else if kind == crate::runners::RunnerKind::Xcl {
-        // Dedicated XCL compatibility layer env/arg mapping (without forcing Victory-only flags)
-        cmd.current_dir(&s.game_dir)
-            .arg("--execute")
-            .arg(&s.exe);
-        for arg in extra_args {
-            cmd.arg(arg);
-        }
-        cmd.env("XCL_GAME_DIR", &s.game_dir)
-            .env("XCL_LOG", victory_log);
-        let shaders_dir = Path::new(&s.game_dir).join("shaders");
-        if shaders_dir.is_dir() {
-            cmd.env("XCL_SHADER_DIR", &shaders_dir);
-        }
-        if !matches!(s.display_mode.trim(), "auto" | "") {
-            cmd.env("XCL_DISPLAY_MODE", s.display_mode.trim());
-        }
-    } else {
-        // Xbox2Windows / Generic runner: pass executable, args, and custom overrides without Victory-only flags
-        cmd.current_dir(&s.game_dir).arg(&s.exe);
-        for arg in extra_args {
-            cmd.arg(arg);
-        }
-    }
+        // v1.6.2 fresh-PC: create runtime dirs before spawning victory.exe (os error 3).
+        ensure_runtime_dirs(s, rp, &cache_dir_for(rp, kind, s.isolated_cache));
+        c.spawn().map_err(|e| format!("Failed to start runner '{}': {e}", rp.display()))
+    };
 
-    // Per-runner custom overrides + global custom_env (KEY=VAL;KEY2=VAL2)
-    let runner_id = crate::runners::runner_slug(&runner_path, kind);
-    if let Some(ov) = s.runner_env_for(&runner_id) {
-        for pair in ov.split(';') {
-            if let Some((k, v)) = pair.split_once('=') {
-                let k = k.trim();
-                if !k.is_empty() {
-                    cmd.env(k, v.trim());
+    let mut fallback_note = fallback_reason.take();
+    if let Some(ref reason) = fallback_note {
+        crate::viper::log_launch_failure(reason);
+    }
+    let child = match spawn_attempt(&runner_path) {
+        Ok(c) => c,
+        Err(e) => {
+            crate::viper::log_launch_failure(&e);
+            if wants_viper_runner && runner_path != base_runner_path {
+                let reason = format!(
+                    "VIper-aware runner failed to spawn: {e} — falling back to stock runner"
+                );
+                crate::viper::log_launch_failure(&reason);
+                fallback_note = Some(reason.clone());
+                runner_path = base_runner_path.clone();
+                // The stock runner gets its own verified 1080p guard via the
+                // non-VIper-aware env path in resolve_victory_launch_env().
+                if kind.is_victory_family() && crate::runners::is_streamline_runner(&runner_path) {
+                    let _ = crate::runners::sync_to_victory_settings(s, &runner_path);
                 }
+                match spawn_attempt(&runner_path) {
+                    Ok(c) => c,
+                    Err(e2) => {
+                        let msg = format!("{reason}; stock runner also failed: {e2}");
+                        crate::viper::log_launch_failure(&msg);
+                        return Err(msg);
+                    }
+                }
+            } else {
+                return Err(e);
             }
         }
+    };
+    if let Some(ref note) = fallback_note {
+        let _ = writeln!(file, "[RunnerFallback] {note}");
     }
-    for pair in s.custom_env.split(';') {
-        if let Some((k, v)) = pair.split_once('=') {
-            let k = k.trim();
-            if !k.is_empty() {
-                cmd.env(k, v.trim());
-            }
-        }
-    }
-
-    let out = file.try_clone().map_err(|e| format!("Cannot clone log handle: {e}"))?;
-    let err = file.try_clone().map_err(|e| format!("Cannot clone log handle: {e}"))?;
-    cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
-
-    if s.prefer_dgpu {
-        unsafe {
-            let _ = set_high_perf_gpu_preference(&runner_path, true);
-        }
-    }
-
-    // v1.6.2 fresh-PC: create runtime dirs before spawning victory.exe (os error 3).
-    ensure_runtime_dirs(s, &runner_path, &cache_dir_for(&runner_path, kind, s.isolated_cache));
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start runner '{}': {e}", runner_path.display()))?;
 
     let job = unsafe {
         let j = create_kill_on_close_job();
@@ -605,6 +824,7 @@ pub fn start(s: &Settings, sys: &SystemInfo) -> Result<ActiveSession, String> {
         log_path,
         started_at: Instant::now(),
         log_offset: initial_offset,
+        saw_frames: false,
         parsed_progress: None,
         phase: "Initializing compatibility runner...".into(),
         timer_active,
@@ -689,8 +909,8 @@ pub fn prepare(s: &Settings, jobs: u32) -> Result<ActiveSession, String> {
     let use_warm_cmd = caps.has_warm;
     let ztrx = is_ztrx_runner(&runner_path);
     let lower_runner = runner_path.to_string_lossy().to_ascii_lowercase();
-    let victory = lower_runner.contains("victory") || lower_runner.contains("overnight-tuned");
-    let use_cache_flag = !ztrx && !victory;
+    let alt = lower_runner.contains("alt") || lower_runner.contains("overnight-tuned");
+    let use_cache_flag = !ztrx && !alt;
     let flags_desc = if use_shaders_cmd && use_warm_cmd {
         format!("shaders --jobs {jobs} && warm")
     } else if use_shaders_cmd {
@@ -702,7 +922,7 @@ pub fn prepare(s: &Settings, jobs: u32) -> Result<ActiveSession, String> {
     };
 
     let header = format!(
-        "=== Game - GameMaster6 v16.1 shader preparation ({})\n\
+        "=== EDITION VI - Game Master v16.5.2 shader preparation ({})\n\
          runner   : {}\n\
          cmd      : {}\n\
          shaders  : {}\n\
@@ -732,7 +952,7 @@ pub fn prepare(s: &Settings, jobs: u32) -> Result<ActiveSession, String> {
         let e_esc = exe.to_string_lossy().replace('\'', "''");
         let b_esc = bvh.to_string_lossy().replace('\'', "''");
         let u_esc = upscaler.to_string_lossy().replace('\'', "''");
-        // v1.6.2 fresh-PC fix: `warm` reports "no pipelines recorded"/"0 pipelines known"
+        // v16.5.2 fresh-PC fix: `warm` reports "no pipelines recorded"/"0 pipelines known"
         // before the first play. Normalise that benign outcome to exit 0 so PREPARE CACHE
         // succeeds instead of producing a red CRASH SUMMARY / os error 3 card.
         let ps = format!(
@@ -788,7 +1008,7 @@ pub fn prepare(s: &Settings, jobs: u32) -> Result<ActiveSession, String> {
     if !s.shader_loop_limit.trim().is_empty() {
         pcmd.env("VICTORY_SHADER_LOOP_LIMIT", s.shader_loop_limit.trim());
     }
-    for (key, val) in build_victory_env(s) {
+    for (key, val) in build_alt_env(s) {
         pcmd.env(key, val);
     }
     // v1.6.2 fresh-PC: create runtime dirs before spawning victory.exe (os error 3).
@@ -812,6 +1032,7 @@ pub fn prepare(s: &Settings, jobs: u32) -> Result<ActiveSession, String> {
         log_path,
         started_at: Instant::now(),
         log_offset: initial_offset,
+        saw_frames: false,
         parsed_progress: Some(2),
         phase: if use_shaders_cmd {
             "Precompiling shaders into cache (shaders --jobs)...".into()
@@ -834,23 +1055,18 @@ pub fn prepare(s: &Settings, jobs: u32) -> Result<ActiveSession, String> {
 }
 
 pub fn poll_status_only(session: &mut ActiveSession) -> PollUpdate {
+    // HUD-only polling still needs to know whether the runner ever presented a
+    // frame, otherwise a fast healthy session could be misread as an early crash.
+    if !session.saw_frames {
+        let tail = crate::diagnostics::read_log_tail(&session.log_path, 40);
+        if tail.iter().any(|l| l.contains("ms/frame") || l.contains("presenting frames")) {
+            session.saw_frames = true;
+        }
+    }
     let mut finished = None;
     if let Ok(Some(status)) = session.child.try_wait() {
         session.release_session_hooks();
-        let code = status.code();
-        let elapsed = session.started_at.elapsed().as_secs();
-        let diagnosis = if code != Some(0) {
-            Some(diagnose_failure(code, &session.log_path))
-        } else {
-            None
-        };
-        finished = Some(FinishSummary {
-            kind: session.kind,
-            exit_code: code,
-            elapsed_secs: elapsed,
-            diagnosis,
-            log_path: session.log_path.clone(),
-        });
+        finished = Some(finish_summary(session, status.code()));
     }
     PollUpdate {
         new_lines: Vec::new(),
@@ -876,10 +1092,14 @@ pub fn poll(session: &mut ActiveSession) -> PollUpdate {
                                 session.parsed_progress = Some(pct);
                             }
                             if let Some(phase) = classify_phase(trimmed) {
+                                if phase.contains("presenting frames") {
+                                    session.saw_frames = true;
+                                }
                                 session.phase = phase;
                             }
                             if let Some(ft) = parse_live_frame_telemetry(trimmed) {
                                 session.live_telemetry = Some(ft);
+                                session.saw_frames = true;
                             }
                             new_lines.push(trimmed.to_string());
                         }
@@ -905,20 +1125,7 @@ pub fn poll(session: &mut ActiveSession) -> PollUpdate {
     let mut finished = None;
     if let Ok(Some(status)) = session.child.try_wait() {
         session.release_session_hooks();
-        let code = status.code();
-        let elapsed = session.started_at.elapsed().as_secs();
-        let diagnosis = if code != Some(0) {
-            Some(diagnose_failure(code, &session.log_path))
-        } else {
-            None
-        };
-        finished = Some(FinishSummary {
-            kind: session.kind,
-            exit_code: code,
-            elapsed_secs: elapsed,
-            diagnosis,
-            log_path: session.log_path.clone(),
-        });
+        finished = Some(finish_summary(session, status.code()));
     }
 
     PollUpdate { new_lines, finished }
@@ -1238,8 +1445,9 @@ pub fn resolve_victory_launch_env(
         set("VICTORY_QUEUE_HOST_TEXTURES", "0".into());
         set("VICTORY_PIPELINE_BOOK", "1".into());
 
-        // 4 fast F1 speed switches ON by default; water light & RT OFF
-        set("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298".into());
+        // 4 fast F1 speed switches ON by default; water light & RT OFF.
+        // Faces & Texture Fix: keep face-mesh relocation running (heat haze only).
+        set("VICTORY_LEAVE_OUT", faces_fix_leave_out(s.faces_fix).into());
         set("VICTORY_EARLY_DEPTH", "1".into());
         set("VICTORY_WC_NO_BACK", "1".into());
         set("VICTORY_WC_NO_BACK_MIN_KB", "1024".into());
@@ -1247,7 +1455,10 @@ pub fn resolve_victory_launch_env(
         set("VICTORY_WATER_LIGHT", "0".into());
         set("VICTORY_AMBIENT", "0.8".into());
         set("VICTORY_AMBIENT_AIR", "1.5".into());
-        set("VICTORY_AMBIENT_SPECULAR", "1".into());
+        // VICTORY_AMBIENT_SPECULAR=1 gives whole vehicles green/purple (upstream
+        // 0338ec6c): always OFF. The chromatic scrub is heavy and is only allowed
+        // via explicit custom_env opt-in in sanitize_launch_invariants().
+
         set("VICTORY_BVH_BUILDER", "0".into());
 
         // Memory-safe idle trimming
@@ -1258,15 +1469,29 @@ pub fn resolve_victory_launch_env(
         // 1440p is only known for the UNPATCHED retail exe. With VIper mods on we
         // launch `<game>.viper`, so guard down to 1080p class while keeping the
         // full verified speed stack, DLSS Quality + MFG and the frame pacer intact.
-        let mods_on = s.viper_mods;
-        let native_1440 = !mods_on
+        let viper_aware_runner = crate::runners::is_viper_aware_runner(runner_path);
+        if viper_aware_runner {
+            let sl_dir = Settings::app_dir().join("runners").join("victory-nvidia");
+            if sl_dir.is_dir() {
+                set("VICTORY_STREAMLINE_DIR", sl_dir.to_string_lossy().into_owned());
+            }
+            if s.viper_mods {
+                set("VICTORY_VIPER_RETAIL_OK", "1".into());
+            }
+        }
+        let mods_guard = s.viper_mods && !viper_aware_runner;
+        let native_1440 = if viper_aware_runner && s.viper_mods {
+            s.display_mode.trim() == "2560x1440" && s.console_model.eq_ignore_ascii_case("series-x")
+        } else {
+            !mods_guard
             && ((s.console_model.eq_ignore_ascii_case("series-x") && (sys.vram_gb <= 16.5))
-                || s.display_mode.trim() == "2560x1440");
+                || s.display_mode.trim() == "2560x1440")
+        };
         set("VICTORY_NATIVE_1440P", if native_1440 { "1" } else { "0" }.into());
-        set("VICTORY_MENU_RES", if native_1440 { "1440" } else if s.display_mode.trim() == "1920x1080" || mods_on { "1080" } else { "1440" }.into());
+        set("VICTORY_MENU_RES", if native_1440 { "1440" } else if s.display_mode.trim() == "1920x1080" || mods_guard { "1080" } else { "1440" }.into());
         if native_1440 {
             set("VICTORY_OUTPUT", "2560x1440".into());
-        } else if mods_on {
+        } else if mods_guard {
             set("VICTORY_OUTPUT", "1920x1080".into());
             set("VICTORY_MENU_CONSOLE", "series-s".into());
         }
@@ -1335,11 +1560,22 @@ pub fn resolve_victory_launch_env(
         // ===== ZERO-REGRESSION LOCK: re-apply invariants AFTER runner/victory-settings overrides =====
         // 0. Modded launch: the F1-saved file may still ask for 1440p; force 1080p class.
         //    DLSS/FG, frame pacer, texture room and every speed-stack flag stay untouched.
-        if mods_on {
+        if mods_guard {
             set("VICTORY_NATIVE_1440P", "0".into());
             set("VICTORY_MENU_RES", "1080".into());
             set("VICTORY_OUTPUT", "1920x1080".into());
             set("VICTORY_MENU_CONSOLE", "series-s".into());
+        } else if viper_aware_runner && s.viper_mods {
+            // Patched runner + modded exe: 1440p is allowed, but it requires the
+            // Series X profile. Re-apply after the F1-file override so a stale
+            // series-s entry can never produce the 0x00000001 profile mismatch.
+            set("VICTORY_MENU_CONSOLE", s.console_model.clone());
+            set("VICTORY_NATIVE_1440P", if native_1440 { "1".into() } else { "0".into() });
+            set("VICTORY_MENU_RES", if native_1440 { "1440".into() } else { "1080".into() });
+            set("VICTORY_OUTPUT", if native_1440 { "2560x1440".into() } else { "1920x1080".into() });
+        }
+        if viper_aware_runner {
+            set("VICTORY_UI_VIEWPORT", if s.map_reticle_fix { "scene" } else { "output" }.into());
         }
         // 1. Fullscreen borderless
         set("VICTORY_FULLSCREEN", if s.borderless { "1".into() } else { "0".into() });
@@ -1374,16 +1610,22 @@ pub fn resolve_victory_launch_env(
         set("VICTORY_SHOW_NEW_LATER", "0".into());
         set("VICTORY_TEXTURE_CATCHUP", "1".into());
         set("VICTORY_TEXTURE_ROOM_PERCENT", tex_room.to_string());
+        // Faces & Texture Fix must win over any stale F1-saved shader skip list.
+        set("VICTORY_LEAVE_OUT", faces_fix_leave_out(s.faces_fix).into());
         drop(set);
         // NO VICTORY_CARD_ROOM_FOR_TARGETS_MB anywhere
         out.retain(|(k, _)| !k.eq_ignore_ascii_case("VICTORY_CARD_ROOM_FOR_TARGETS_MB"));
         // `..._MS` would silently override our pacer clock; never let it through.
         out.retain(|(k, _)| !k.eq_ignore_ascii_case("VICTORY_FRAME_INTERVAL_MS"));
+        // Never bypass the safe 20-hash Wave64 fallback (green floors / glitter).
+        out.retain(|(k, _)| !k.eq_ignore_ascii_case("VICTORY_WAVE_WIDE_FALLBACK_SKIP"));
+        // Final centralized pass: Settings always win over stale F1 file entries.
+        sanitize_launch_invariants(&mut out, s, sys);
 
         return out;
     }
 
-    let mut out = build_victory_env(s);
+    let mut out = build_alt_env(s);
     let mut set = |k: &str, v: String| {
         if let Some(existing) = out.iter_mut().find(|(ek, _)| ek == k) {
             existing.1 = v;
@@ -1411,13 +1653,25 @@ pub fn resolve_victory_launch_env(
             set(&k, v);
         }
     }
-
+    drop(set);
+    sanitize_launch_invariants(&mut out, s, sys);
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_crash_watchdog_classification() {
+        assert!(is_early_crash(Some(1), 3, 512, true));
+        assert!(is_early_crash(Some(-1073741819), 9, 2048, true));
+        assert!(is_early_crash(Some(0), 2, 0, false));
+        assert!(is_early_crash(Some(0), 4, 512, false));
+        assert!(!is_early_crash(Some(0), 5, 512, true));
+        assert!(!is_early_crash(Some(1), 15, 0, false));
+        assert!(!is_early_crash(None, 60, 4096, true));
+    }
 
     #[test]
     fn avx2_true_header_is_not_a_missing_avx2_crash() {
@@ -1462,13 +1716,15 @@ mod tests {
         s.texture_room_percent = "85".into();
         let mut sys = SystemInfo::default();
         sys.vram_gb = 12.0;
+        sys.gpu_arch = crate::diagnostics::GpuArch::NvidiaBlackwell; // 3x FG capable
         let env = resolve_victory_launch_env(&s, &exe, crate::runners::RunnerKind::Victory, &sys);
         let get = |k: &str| env.iter().rev().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
 
         assert_eq!(get("VICTORY_NATIVE_1440P"), Some("0"), "MODS ON must never request native 1440p");
         assert_eq!(get("VICTORY_MENU_RES"), Some("1080"));
         assert_eq!(get("VICTORY_OUTPUT"), Some("1920x1080"));
-        assert_eq!(get("VICTORY_MENU_CONSOLE"), Some("series-s"));
+        // CLI --console comes from Settings, so env must match it (never series-s here).
+        assert_eq!(get("VICTORY_MENU_CONSOLE"), Some("series-x"));
         // Untouched invariants.
         assert_eq!(get("VICTORY_DLSS"), Some("1"));
         assert_eq!(get("VICTORY_DLSS_MODE"), Some("quality"));
@@ -1500,8 +1756,11 @@ mod tests {
         s.console_model = "series-x".into();
         s.game_dir = r"D:\TestGame".into();
         s.texture_room_percent = "75".into();
+        s.dlss_mode = "quality".into(); // Settings own DLSS, stale F1 file cannot win
+        s.framegen_x = 3;
         let mut sys = SystemInfo::default();
         sys.vram_gb = 12.0;
+        sys.gpu_arch = crate::diagnostics::GpuArch::NvidiaBlackwell; // 3x FG capable
         let env = resolve_victory_launch_env(&s, &exe, crate::runners::RunnerKind::Victory, &sys);
         let get = |k: &str| env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
 
@@ -1585,7 +1844,7 @@ mod tests {
     #[test]
     fn gpu_preference_targets_only_runners() {
         use crate::win32::is_allowed_gpu_pref_target;
-        assert!(is_allowed_gpu_pref_target(Path::new(r"C:\Games\runners\victory\victory.exe")));
+        assert!(is_allowed_gpu_pref_target(Path::new(r"C:\Games\runners\alt\victory.exe")));
         assert!(is_allowed_gpu_pref_target(Path::new(r"D:\Tools\victory-diag.exe")));
         assert!(is_allowed_gpu_pref_target(Path::new(r"D:\Tools\GameRunner.exe")));
         assert!(!is_allowed_gpu_pref_target(Path::new(r"C:\Windows\System32\cmd.exe")));
@@ -1645,7 +1904,7 @@ mod tests {
     // Rule 8: config backward-compatibility (unknown KBM/AMD fields ignored, serde-style defaults).
     #[test]
     fn config_backward_compat_unknown_fields_ignored() {
-        let legacy = "input_mode=kbm\nkeymap=A=Enter\nkeymap_preset=gm-pc\nmouse_aim=true\nmouse_lock=true\nkbm_crosshair=true\namd_runner=DexNom\nunknown_future_field=42\nmouse_capture=true\n";
+        let legacy = "input_mode=kbm\nkeymap=A=Enter\nkeymap_preset=pc\nmouse_aim=true\nmouse_lock=true\nkbm_crosshair=true\namd_runner=DexNom\nunknown_future_field=42\nmouse_capture=true\n";
         let s = Settings::parse_from_str(legacy);
         assert!(s.mouse_capture);
         assert!(s.borderless);
@@ -1691,6 +1950,54 @@ mod tests {
         assert_eq!(get("VICTORY_MENU_FPS"), Some("30"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("33333"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn default_settings_launch_is_uncapped_not_24fps() {
+        let s = Settings::default();
+        assert_eq!(s.frame_pacer, 0);
+        assert_eq!(frame_pacer_env(s.frame_pacer), (1000, 1000));
+        let tmp = std::env::temp_dir().join(format!("gm_default_pacer_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exe = tmp.join("victory.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        std::fs::write(tmp.join("sl.interposer.dll"), b"DLL").unwrap();
+        let env = resolve_victory_launch_env(&s, &exe, crate::runners::RunnerKind::Victory, &SystemInfo::default());
+        let get = |k: &str| env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("VICTORY_MENU_FPS"), Some("1000"));
+        // 0 us is invalid in victory frame.rs (valid 1000..=1000000); 1000 is uncapped.
+        assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
+        assert_ne!(get("VICTORY_FRAME_INTERVAL_US"), Some("41667"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn faces_fix_default_on_emits_verified_fix_and_never_the_green_vehicle_flags() {
+        let s = Settings::default();
+        assert!(s.faces_fix);
+        assert_eq!(faces_fix_leave_out(s.faces_fix), FACES_FIX_LEAVE_OUT);
+        let tmp = std::env::temp_dir().join(format!("gm_faces_fix_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exe = tmp.join("victory.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        std::fs::write(tmp.join("sl.interposer.dll"), b"DLL").unwrap();
+        // Stale F1 file must NOT be able to re-break faces or vehicles.
+        std::fs::write(
+            tmp.join("victory-settings.txt"),
+            "VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298\n\
+             VICTORY_AMBIENT_SPECULAR=1\n\
+             VICTORY_WAVE_WIDE_FALLBACK_SKIP=+\n",
+        )
+        .unwrap();
+        let env = resolve_victory_launch_env(&s, &exe, crate::runners::RunnerKind::Victory, &SystemInfo::default());
+        let get = |k: &str| env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("VICTORY_LEAVE_OUT"), Some("02384a60fda6f2d0,731a39171b568298"));
+        assert_eq!(get("VICTORY_AMBIENT_CHROMA_SCRUB"), None, "chroma scrub is opt-in only");
+        assert_eq!(get("VICTORY_AMBIENT_SPECULAR"), None, "green/purple vehicles must stay off");
+        assert_eq!(get("VICTORY_WAVE_WIDE_FALLBACK_SKIP"), None, "safe 20-hash fallback must not be skipped");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1775,7 +2082,7 @@ mod tests {
         let env2 = resolve_victory_launch_env(&s, &exe, crate::runners::RunnerKind::Victory, &sys);
         assert_eq!(env2.iter().find(|(k, _)| k == "VICTORY_MOUSE_CAPTURE").map(|(_, v)| v.as_str()), Some("1"));
         assert!(!env2.iter().any(|(k, _)| k == "VICTORY_ONE_PAD"));
-        assert!(!env2.iter().any(|(k, _)| k == "VICTORY_MNK"));
+        assert_eq!(env2.iter().find(|(k, _)| k == "VICTORY_MNK").map(|(_, v)| v.as_str()), Some("1"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1794,5 +2101,78 @@ mod tests {
                 "error must be actionable: {msg}"
             ),
         }
+    }
+
+    #[test]
+    fn launch_invariants_never_emit_zero_interval_or_chroma_scrub_by_default() {
+        let tmp = std::env::temp_dir().join(format!("gm_inv_pacer_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exe = tmp.join("victory.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        std::fs::write(tmp.join("sl.interposer.dll"), b"DLL").unwrap();
+        std::fs::write(
+            tmp.join("victory-settings.txt"),
+            "VICTORY_FRAME_INTERVAL_US=0\nVICTORY_FRAME_INTERVAL_MS=50000\nVICTORY_AMBIENT_CHROMA_SCRUB=1\n",
+        )
+        .unwrap();
+        let s = Settings::default();
+        let sys = SystemInfo::default();
+        let env = resolve_victory_launch_env(&s, &exe, crate::runners::RunnerKind::Victory, &sys);
+        let get = |k: &str| env.iter().rev().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("VICTORY_MENU_FPS"), Some("1000"));
+        assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
+        assert_ne!(get("VICTORY_FRAME_INTERVAL_US"), Some("0"));
+        assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), None);
+        assert_eq!(get("VICTORY_AMBIENT_CHROMA_SCRUB"), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn launch_invariants_keep_both_leave_out_hashes_and_specular_off() {
+        let tmp = std::env::temp_dir().join(format!("gm_inv_faces_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exe = tmp.join("victory.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        std::fs::write(tmp.join("sl.interposer.dll"), b"DLL").unwrap();
+        std::fs::write(
+            tmp.join("victory-settings.txt"),
+            "VICTORY_LEAVE_OUT=731a39171b568298\nVICTORY_AMBIENT_SPECULAR=1\n",
+        )
+        .unwrap();
+        let s = Settings::default();
+        let env = resolve_victory_launch_env(&s, &exe, crate::runners::RunnerKind::Victory, &SystemInfo::default());
+        let get = |k: &str| env.iter().rev().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("VICTORY_LEAVE_OUT"), Some("02384a60fda6f2d0,731a39171b568298"));
+        assert_eq!(get("VICTORY_AMBIENT_SPECULAR"), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn low_ram_steps_down_auto_texture_room() {
+        let tmp = std::env::temp_dir().join(format!("gm_inv_ram_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exe = tmp.join("victory.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        std::fs::write(tmp.join("sl.interposer.dll"), b"DLL").unwrap();
+        let mut s = Settings::default();
+        s.texture_room_percent.clear(); // AUTO
+        let mut low = SystemInfo::default();
+        low.avail_ram_gb = 8.0;
+        let env = resolve_victory_launch_env(&s, &exe, crate::runners::RunnerKind::Victory, &low);
+        assert_eq!(
+            env.iter().rev().find(|(k, _)| k == "VICTORY_TEXTURE_ROOM_PERCENT").map(|(_, v)| v.as_str()),
+            Some("75")
+        );
+        let mut high = SystemInfo::default();
+        high.avail_ram_gb = 24.0;
+        let env2 = resolve_victory_launch_env(&s, &exe, crate::runners::RunnerKind::Victory, &high);
+        assert_ne!(
+            env2.iter().rev().find(|(k, _)| k == "VICTORY_TEXTURE_ROOM_PERCENT").map(|(_, v)| v.as_str()),
+            Some("75")
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

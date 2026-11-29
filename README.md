@@ -2,7 +2,7 @@
 
 <img src="assets/banner.png" alt="Game Master 6 Banner" width="100%" />
 
-# Game Master 6 — v1.9.2
+# Game Master 6 — v2.0.0
 
 **Native Windows launcher and NVIDIA RTX auto-tuner for Xbox Series compatibility runners.**
 
@@ -10,7 +10,7 @@
 [![GPU](https://img.shields.io/badge/GPU-NVIDIA%20RTX-76b900?style=for-the-badge)](https://www.nvidia.com/)
 [![Built with](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Win32%20GDI-ff2e93?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-GPL--3.0-22c55e?style=for-the-badge)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.9.2-f59e0b?style=for-the-badge)](https://github.com/<owner>/game-master-6/releases)
+[![Release](https://img.shields.io/badge/Release-v2.0.0-f59e0b?style=for-the-badge)](https://github.com/divyeshganta/game-master-6/releases)
 
 </div>
 
@@ -20,7 +20,7 @@
 
 Game Master 6 is a small, native Rust + Win32 GDI Windows launcher for Xbox Series compatibility runners. It detects your GPU, applies a safe NVIDIA RTX preset, prepares the shader cache, launches the game, and bridges an optional mod suite — all without touching your original game files. Release builds are self-contained and **contain no game files or third-party binaries**. Licensed under **GPL-3.0**.
 
-> **v1.9.2:** The crash analyzer no longer mistakes the launcher's own `AVX2=true` hardware header for a missing-AVX2 failure; real runner errors are surfaced verbatim, with a clear explanation when native 1440p is requested from a modded executable. Launching with mods on now automatically guards to 1080p class so the runner's executable-integrity check is never tripped, while DLSS Quality, multi-frame generation, the frame pacer, the full speed stack and texture room stay intact. Mods off keeps native 1440p on the unpatched retail executable.
+> **v2.0.0:** GateShield scans every mod DLL before it is enabled, and the built-in First-Party Suite lists Game Master's own modules from a static, in-repo catalog with no downloads. Keyboard-first menu navigation (Tab / W / S / A / D / Enter / Backspace) replaces the retired controller bridge. A dedicated VIper-aware runner permits native 1440p with DLSS Quality and multi-frame generation on modded launches while the stock runner is left untouched. A one-time settings migration upgrades legacy 24 FPS caps to uncapped and retires the controller bridge without overwriting explicit v2 choices. Launch-time invariants keep the verified shader skip list, safe reflections, and Settings-owned frame pacing even when an older F1 file is stale. Low-RAM systems step down texture room automatically and multi-frame generation is clamped on hardware without native support. The PLAY and MODS tabs are decluttered, and an early-crash recovery offer lets you relaunch safely at 1080p on the stock runner without changing your saved profile.
 
 ---
 
@@ -48,7 +48,7 @@ RTX 20 / 30 cards use the `VICTORY_MENU_FG_TYPE=auto` fallback; RTX 50 cards sup
 ## The six tabs
 
 - **PLAY** — hardware summary, presets, mod strip, cache preparation and launch.
-- **MODS** — the Game Master mod suite: installed mods, controller chords and Controls & Quick Guide.
+- **MODS** — the Game Master mod suite: installed mods, the First-Party Suite, keyboard controls and GateShield.
 - **RUNNERS** — pick, add, build or update a runner, plus the VIper Mods panel.
 - **SAVES** — one-click save snapshots and restore.
 - **DIAG** — file checks, live logs and a shareable debug bundle.
@@ -56,20 +56,26 @@ RTX 20 / 30 cards use the `VICTORY_MENU_FG_TYPE=auto` fallback; RTX 50 cards sup
 
 ---
 
-## MODS tab & controller bridge
+## Mods and keyboard controls
 
-Powered by VIper — `gitlab.com/viper-mods-group/viper`. The dedicated MODS tab lists installed mods with enable/disable toggles, plus per-group controller toggles (menu combo, driving shortcuts, quick presets). The bridge is **read-only**: it polls XInput on a background thread and sends keyboard events only while the runner is in the foreground. It never touches rumble or gamepad state.
+The MODS tab lists locally installed modules and the built-in First-Party Suite catalog. GateShield scans installed modules before enablement and again before launch. Install VIper and any modules separately.
 
-| Action | Controller | 60% keyboard |
-|---|---|---|
-| Open / close menu | View + R3 (default; selectable LB + L3 / Keyboard Only) | Tab / F4 |
-| Navigate / select / back | D-Pad / A / B | Arrows / Enter / Backspace |
-| Nitro | L3 + B | Right Shift |
-| Flip & repair | R3 + X | `,` |
-| Favorite car / gun | R3 + D-Up / D-Right | `-` / `0` |
-| Panic fix | R3 + D-Down | `9` |
+| Action | Keyboard |
+|---|---|
+| Open / close menu | Tab |
+| Navigate / page | W / S and A / D |
+| Select / back | Enter / Backspace |
+| Star / unstar the selected favorite | F |
+| Nitro | Shift |
+| Flip / repair | `,` |
+| Favorite car / weapon | `-` / `0` |
+| Panic fix | `9` |
 
-A read-only HAGS pre-flight check reports hardware-accelerated GPU scheduling status in PLAY and DIAG (enabled = DLSS FG ready). Session benchmarks read real per-frame logs, filtering out loading noise so avg FPS reflects gameplay and Streamline/VRAM error counts are accurate. With mods enabled, a toggleable auto-backup snapshots the save vault to `backups\saves\auto-premod-*.zip` (keeping the latest 5) before launch. An `EDIT BINDINGS.INI` action opens the runner's `bindings.ini` from SETTINGS. `GAME KBM: OFF (Menu Only)` emits the runner's native `VICTORY_MNK=0` alongside mouse/pad isolation, so the controller plays while the keyboard drives the mod menu. The menu combo is selectable in the MODS tab: **View + R3** (default, no gameplay conflict), **LB + L3**, or **Keyboard Only (Tab / F4)**. VIper updates use the GitLab Releases API (with rollback and a guard against the broken v0.2.7 build).
+**GAME KBM: OFF** leaves the keyboard available for the mod menu while you play with a controller. The auto-backup option takes a save snapshot before a modded launch.
+
+The optional VIper-aware runner is installed separately. Place its `victory.exe` in `runners/victory-nvidia-viper/` beside the launcher. A supported build enables **MAP FIX** for the pause-map reticle and permits 1440p with the Series X profile on modded launches. With the stock runner, modded launches use the 1080p fallback. DLSS and Frame Generation require a compatible runner and GPU.
+
+HAGS pre-flight reports an explicit Windows registry override when present. **LAST SESSION** shows the most recent recorded game run of at least five seconds. **VIEW LOGS** opens the detailed diagnostics.
 
 ---
 
@@ -101,7 +107,7 @@ A read-only HAGS pre-flight check reports hardware-accelerated GPU scheduling st
 ## Build from source
 
 ```powershell
-git clone https://github.com/<owner>/game-master-6.git
+git clone https://github.com/divyeshganta/game-master-6.git
 cd game-master-6
 cargo build --release
 ```

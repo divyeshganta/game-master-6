@@ -22,7 +22,7 @@ pub fn evaluate(s: &Settings, sys: &SystemInfo, audit: &AssetAudit) -> PreFlight
     let mut issues: Vec<String> = Vec::new();
     let mut checks: Vec<(bool, String)> = Vec::new();
 
-    // 1. CPU AVX2 (required by VIctory/victory)
+    // 1. CPU AVX2 (required by VIctory/ALT)
     if !sys.avx2 {
         score -= 40;
         let msg = "CPU lacks AVX2 support".to_string();
@@ -78,9 +78,9 @@ pub fn evaluate(s: &Settings, sys: &SystemInfo, audit: &AssetAudit) -> PreFlight
 
     // 4b. HAGS (read-only advisory; never changes the score).
     match unsafe { crate::win32::read_hags_mode() } {
-        Some(2) => checks.push((true, "HAGS Enabled (DLSS FG Ready)".into())),
-        Some(_) => checks.push((false, "HAGS Disabled - enable in Windows Graphics Settings".into())),
-        None => checks.push((true, "HAGS: Unknown".into())),
+        Some(2) => checks.push((true, "HAGS: ON".into())),
+        Some(1) => checks.push((false, "HAGS: OFF".into())),
+        _ => checks.push((true, "HAGS: Windows default".into())),
     }
 
     // 5. Shader cache readiness

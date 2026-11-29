@@ -1,4 +1,4 @@
-//! VIper mod-framework bridge (v1.7.0).
+//! VIper mod-framework bridge (v16.7.0).
 //!
 //! VIper is a STATIC patcher, not a DLL injector: `viper.exe patch <game.exe>` writes
 //! `<game>.viper` next to the game with every `mods/*.dll` linked into a new PE section
@@ -255,9 +255,85 @@ pub fn check_latest_async() -> Receiver<Result<ReleaseInfo, String>> {
     rx
 }
 
-/// True when `<game>.viper` is newer than viper.exe and every mods/*.dll + *.toml.
-/// Avoids re-running the patcher on every launch (the main cause of intermittent
-/// "PLAY does nothing": a patcher process racing the launcher over a locked file).
+/// Sidecar that records the exact mod set linked into `<game>.viper`.
+/// The patched exe itself cannot hold arbitrary fingerprint metadata, so its
+/// companion `.mods.sig` is the cache identity for BOTH timestamp and size.
+pub fn patch_manifest_path(game_exe: &Path) -> PathBuf {
+    let game_dir = game_exe.parent().unwrap_or(Path::new("."));
+    let mut s = patched_exe(game_dir, game_exe).as_os_str().to_string_lossy().into_owned();
+    s.push_str(".mods.sig");
+    PathBuf::from(s)
+}
+
+fn unix_millis(t: std::time::SystemTime) -> u128 {
+    t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()
+}
+
+/// (name, size, mtime-ms) for every ACTIVE mod — one row per line.
+pub fn active_mod_fingerprints(game_dir: &Path) -> Vec<(String, u64, u128)> {
+    let mut out: Vec<(String, u64, u128)> = scan_mods(game_dir)
+        .into_iter()
+        .filter(|m| m.enabled)
+        .filter_map(|m| {
+            let meta = std::fs::metadata(&m.path).ok()?;
+            let name = m.name.replace(['\t', '\r', '\n'], " ");
+            Some((name, meta.len(), meta.modified().map(unix_millis).unwrap_or(0)))
+        })
+        .collect();
+    // VIper also links mods/*.toml configuration into the patched copy.
+    if let Ok(rd) = std::fs::read_dir(mods_dir(game_dir)) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
+            if !name.to_ascii_lowercase().ends_with(".toml") || name.starts_with('.') {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                out.push((
+                    name.replace(['\t', '\r', '\n'], " "),
+                    meta.len(),
+                    meta.modified().map(unix_millis).unwrap_or(0),
+                ));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    out
+}
+
+fn encode_fingerprints(rows: &[(String, u64, u128)]) -> String {
+    rows.iter()
+        .map(|(n, s, t)| format!("{n}\t{s}\t{t}\n"))
+        .collect()
+}
+
+fn decode_fingerprints(text: &str) -> Vec<(String, u64, u128)> {
+    let mut rows: Vec<(String, u64, u128)> = text
+        .lines()
+        .filter_map(|line| {
+            let mut p = line.split('\t');
+            let name = p.next()?.to_string();
+            let size = p.next()?.parse().ok()?;
+            let time = p.next()?.parse().ok()?;
+            Some((name, size, time))
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    rows
+}
+
+/// Called after a successful re-patch so the next launch can prove the cached
+/// `<game>.viper` still matches every active DLL's timestamp AND size.
+pub fn write_patch_manifest(game_exe: &Path) -> std::io::Result<()> {
+    let game_dir = game_exe.parent().unwrap_or(Path::new("."));
+    let rows = active_mod_fingerprints(game_dir);
+    std::fs::write(patch_manifest_path(game_exe), encode_fingerprints(&rows))
+}
+
+/// True when `<game>.viper` is newer than viper.exe AND still matches every
+/// active mods/*.dll timestamp and size. Avoids re-running the patcher on every
+/// launch (a patcher process racing the launcher over a locked file). A changed
+/// mod — even one rewritten with its old timestamp — forces an automatic re-patch.
 pub fn patch_is_current(game_exe: &Path) -> bool {
     let game_dir = game_exe.parent().unwrap_or(Path::new("."));
     let out = patched_exe(game_dir, game_exe);
@@ -268,23 +344,13 @@ pub fn patch_is_current(game_exe: &Path) -> bool {
             return false;
         }
     }
-    let Ok(rd) = std::fs::read_dir(mods_dir(game_dir)) else {
-        return true; // no mods folder: the built-in trainer was linked
-    };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
-        let lower = name.to_ascii_lowercase();
-        if lower.starts_with('.') || !(lower.ends_with(".dll") || lower.ends_with(".toml")) {
-            continue;
-        }
-        if let Ok(m) = entry.metadata() {
-            if m.modified().map_or(false, |t| t > out_time) {
-                return false;
-            }
-        }
+    let current = active_mod_fingerprints(game_dir);
+    match std::fs::read_to_string(patch_manifest_path(game_exe)) {
+        Ok(text) => decode_fingerprints(&text) == current,
+        // Legacy patched copy with no fingerprint sidecar: trust it only when
+        // there were no active DLLs to link. Otherwise re-patch once.
+        Err(_) => current.is_empty(),
     }
-    true
 }
 
 /// Kill a lingering VIper patcher before launching so Windows file locks cannot
@@ -351,6 +417,11 @@ pub fn repatch(game_exe: &Path) -> Result<PathBuf, String> {
         log_launch_failure(&msg);
         return Err(msg);
     }
+    if let Err(e) = write_patch_manifest(game_exe) {
+        let msg = format!("Cannot record VIper patch fingerprint: {e}");
+        log_launch_failure(&msg);
+        return Err(msg);
+    }
     Ok(path)
 }
 
@@ -363,9 +434,66 @@ pub fn ensure_patched(game_exe: &Path) -> Result<PathBuf, String> {
     repatch(game_exe)
 }
 
+/// Names of every Win32 DLL a PE imports, read with the zero-unsafe GateShield
+/// parser. Pure helper: no filesystem access, so it is directly testable.
+pub fn pe_import_names(bytes: &[u8]) -> Vec<String> {
+    crate::gateshield::scan_pe_bytes(bytes).imports
+}
+
+/// VIper 0.2.6 loads WebView2 through a loader DLL. A downloaded build that
+/// imports `WebView2Loader.dll` but does not ship it beside `viper.exe` would
+/// break every modded launch, so the update must be aborted before install.
+pub fn webview2_import_ok(exe_bytes: &[u8], sibling_names: &[String]) -> bool {
+    let needs_loader = pe_import_names(exe_bytes)
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case("WebView2Loader.dll"));
+    !needs_loader
+        || sibling_names
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case("WebView2Loader.dll"))
+}
+
+fn webview2_block_message() -> String {
+    let installed = installed_version();
+    let kept = if installed.is_empty() { DEFAULT_VERSION.to_string() } else { installed };
+    format!(
+        "Update aborted: the downloaded viper.exe imports WebView2Loader.dll but does not bundle it. Kept verified VIper v{kept}."
+    )
+}
+
+fn sibling_file_names(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().filter_map(|e| e.file_name().to_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+/// Force the verified 1080p guard for a SAFE LAUNCH on the stock runner.
+/// Applied after all F1/profile overrides so a saved 1440p profile can never
+/// win; the user's saved profile file itself is never rewritten.
+pub fn apply_safe_1080_guard(env: &mut Vec<(String, String)>) {
+    let mut set = |k: &str, v: &str| {
+        if let Some(existing) = env.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+            existing.1 = v.to_string();
+        } else {
+            env.push((k.to_string(), v.to_string()));
+        }
+    };
+    set("VICTORY_NATIVE_1440P", "0");
+    set("VICTORY_MENU_RES", "1080");
+    set("VICTORY_OUTPUT", "1920x1080");
+    set("VICTORY_MENU_CONSOLE", "series-s");
+}
+
 /// GitLab releases publish a bare `viper.exe`; keep one-click rollback identical.
 pub fn install_from_exe(exe_path: &Path, version: &str) -> Result<(), String> {
     let root = viper_root();
+    let exe_bytes = std::fs::read(exe_path).map_err(|e| format!("Cannot read update binary: {e}"))?;
+    let siblings = sibling_file_names(exe_path.parent().unwrap_or(Path::new(".")));
+    if !webview2_import_ok(&exe_bytes, &siblings) {
+        let msg = webview2_block_message();
+        log_launch_failure(&msg);
+        return Err(msg);
+    }
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     if root.join("viper.exe").is_file() {
         let backup = backup_dir();
@@ -390,6 +518,29 @@ pub fn install_from_zip(zip_path: &Path, version: &str) -> Result<(), String> {
     }
     let file = std::fs::File::open(zip_path).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("bad zip: {e}"))?;
+    let mut payloads: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let Some(owned_name) = entry.enclosed_name().map(|p| p.to_path_buf()) else { continue };
+        let file_name = owned_name.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        names.push(file_name.to_string());
+        if !file_name.eq_ignore_ascii_case("viper.exe")
+            && !file_name.eq_ignore_ascii_case("default_emulator.dll")
+        {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut bytes).map_err(|e| e.to_string())?;
+        payloads.push((file_name.to_string(), bytes));
+    }
+    if let Some((_, bytes)) = payloads.iter().find(|(n, _)| n.eq_ignore_ascii_case("viper.exe")) {
+        if !webview2_import_ok(bytes, &names) {
+            let msg = webview2_block_message();
+            log_launch_failure(&msg);
+            return Err(msg);
+        }
+    }
     let root = viper_root();
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let backup = backup_dir();
@@ -398,18 +549,8 @@ pub fn install_from_zip(zip_path: &Path, version: &str) -> Result<(), String> {
         let stamp = format!("viper-{}.exe", installed_version().replace('.', "_"));
         let _ = std::fs::copy(root.join("viper.exe"), backup.join(stamp));
     }
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let Some(name) = entry.enclosed_name() else { continue };
-        let file_name = name.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if !file_name.eq_ignore_ascii_case("viper.exe")
-            && !file_name.eq_ignore_ascii_case("default_emulator.dll")
-        {
-            continue;
-        }
-        let target = root.join(file_name);
-        let mut out = std::fs::File::create(&target).map_err(|e| e.to_string())?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+    for (name, bytes) in payloads {
+        std::fs::write(root.join(name), bytes).map_err(|e| e.to_string())?;
     }
     if !root.join("viper.exe").is_file() {
         return Err("release zip did not contain viper.exe".into());
@@ -530,11 +671,85 @@ mod tests {
         std::fs::write(&exe, b"EXE").unwrap();
         let patched = patched_exe(&game, &exe);
         std::fs::write(&patched, b"VIPER").unwrap();
+        write_patch_manifest(&exe).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(30));
         assert!(patch_is_current(&exe), "fresh patched copy should skip re-patching");
         std::fs::write(mods.join("mod.dll"), b"DLL").unwrap();
         assert!(!patch_is_current(&exe), "newer mod must force a re-patch");
         let _ = std::fs::remove_dir_all(&game);
+    }
+
+    #[test]
+    fn patch_fingerprint_detects_size_change_with_unchanged_timestamp() {
+        let game = std::env::temp_dir().join(format!("gm_viper_size_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&game);
+        let mods = game.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let dll = mods.join("a.dll");
+        std::fs::write(&dll, b"SHORT").unwrap();
+        let exe = game.join("title.exe");
+        std::fs::write(&exe, b"EXE").unwrap();
+        std::fs::write(patched_exe(&game, &exe), b"VIPER").unwrap();
+        write_patch_manifest(&exe).unwrap();
+        assert!(patch_is_current(&exe));
+        let stamp = std::fs::metadata(&dll).unwrap().modified().unwrap();
+        std::fs::write(&dll, b"MUCH LONGER CONTENT THAN BEFORE").unwrap();
+        std::fs::OpenOptions::new().write(true).open(&dll).unwrap().set_modified(stamp).unwrap();
+        assert_eq!(std::fs::metadata(&dll).unwrap().modified().unwrap(), stamp);
+        assert!(!patch_is_current(&exe), "changed DLL size must force a re-patch");
+        let _ = std::fs::remove_dir_all(&game);
+    }
+
+    /// Minimal PE32+ x64 image with one import descriptor, for pure helper tests.
+    fn pe_with_import(dll: &str) -> Vec<u8> {
+        let mut b = vec![0u8; 0x1000];
+        b[0..2].copy_from_slice(b"MZ");
+        b[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        b[0x80..0x84].copy_from_slice(b"PE\0\0");
+        b[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        b[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        let opt = 0x98usize;
+        b[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes());
+        b[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        b[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        let sec = opt + 0xF0;
+        b[sec..sec + 6].copy_from_slice(b".rdata");
+        b[sec + 8..sec + 12].copy_from_slice(&0x0C00u32.to_le_bytes());
+        b[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        b[sec + 16..sec + 20].copy_from_slice(&0x0C00u32.to_le_bytes());
+        b[sec + 20..sec + 24].copy_from_slice(&0x0400u32.to_le_bytes());
+        let dd = opt + 112;
+        b[dd + 8..dd + 12].copy_from_slice(&0x1700u32.to_le_bytes()); // RVA -> raw 0xB00
+        b[dd + 12..dd + 16].copy_from_slice(&0x40u32.to_le_bytes());
+        b[0x900..0x900 + dll.len()].copy_from_slice(dll.as_bytes());
+        b[0x900 + dll.len()] = 0;
+        // raw 0x900 maps to RVA 0x1500; raw 0xB00 maps to RVA 0x1700.
+        b[0xB00 + 12..0xB00 + 16].copy_from_slice(&0x1500u32.to_le_bytes());
+        b.to_vec()
+    }
+
+    #[test]
+    fn webview2_import_guard_requires_bundled_loader() {
+        let with_import = pe_with_import("WebView2Loader.dll");
+        assert!(pe_import_names(&with_import).iter().any(|n| n.eq_ignore_ascii_case("webview2loader.dll")));
+        assert!(!webview2_import_ok(&with_import, &[]), "unbundled loader must abort update");
+        assert!(webview2_import_ok(&with_import, &["viper.exe".into(), "WebView2Loader.DLL".into()]));
+        let clean = pe_with_import("KERNEL32.dll");
+        assert!(webview2_import_ok(&clean, &[]), "unrelated imports must not block the update");
+    }
+
+    #[test]
+    fn safe_launch_1080_guard_overrides_saved_profile() {
+        let mut env = vec![
+            ("VICTORY_NATIVE_1440P".into(), "1".into()),
+            ("VICTORY_OUTPUT".into(), "2560x1440".into()),
+            ("VICTORY_MENU_RES".into(), "1440".into()),
+        ];
+        apply_safe_1080_guard(&mut env);
+        assert_eq!(env[0].1, "0");
+        assert_eq!(env[1].1, "1920x1080");
+        assert_eq!(env[2].1, "1080");
+        assert!(env.iter().any(|(k, v)| k == "VICTORY_MENU_CONSOLE" && v == "series-s"));
     }
 
     #[test]

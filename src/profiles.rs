@@ -1,5 +1,5 @@
 //! Portable Community Profile Export / Import (`.gmprofile`) for v15.2
-//! Allows sharing hardware-tuned victory presets, Advanced flags, and HUD mode.
+//! Allows sharing hardware-tuned ALT presets, Advanced flags, and HUD mode.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ pub fn export_profile(s: &Settings, name: &str) -> Result<PathBuf, String> {
     };
     let dest = dir.join(format!("{stem}.gmprofile"));
     let body = format!(
-        "# Game GameMaster6 v15.2 Portable Profile\n\
+        "# EDITION VI Game Master v15.2 Portable Profile\n\
          active_preset={}\n\
          console={}\n\
          display_mode={}\n\
