@@ -243,6 +243,18 @@ pub struct ActiveSession {
 }
 
 impl ActiveSession {
+    /// Called on the UI thread, which also releases the thread-scoped wake state.
+    pub fn activate_game_hooks(&mut self, timer_1ms: bool) {
+        unsafe {
+            if timer_1ms {
+                set_timer_1ms(true);
+            }
+            set_keep_awake(true);
+        }
+        self.timer_active = timer_1ms;
+        self.keep_awake_active = true;
+    }
+
     /// Releases all session-scoped Win32 hooks (1ms timer, KeepAwake, and Job Object).
     pub fn release_session_hooks(&mut self) {
         self.job.take();
@@ -414,7 +426,7 @@ pub fn faces_fix_leave_out(_on: bool) -> &'static str {
 
 /// Applied last to the launch environment so stale `victory-settings.txt`
 /// entries can never override Game Master's verified choices.
-fn sanitize_launch_invariants(out: &mut Vec<(String, String)>, s: &Settings, sys: &SystemInfo) {
+fn sanitize_launch_invariants(out: &mut Vec<(String, String)>, s: &Settings, sys: &SystemInfo, modded_native_1440: Option<bool>) {
     let mut set = |k: &str, v: String| {
         if let Some(entry) = out.iter_mut().find(|(ek, _)| ek == k) {
             entry.1 = v;
@@ -426,8 +438,13 @@ fn sanitize_launch_invariants(out: &mut Vec<(String, String)>, s: &Settings, sys
     let (fps, interval) = frame_pacer_env(s.frame_pacer);
     set("VICTORY_MENU_FPS", fps.to_string());
     set("VICTORY_FRAME_INTERVAL_US", interval.max(1000).to_string());
-    // The CLI `--console` argument comes from Settings, so the env must match it.
-    set("VICTORY_MENU_CONSOLE", s.console_model.clone());
+    // build_game_cmd also uses this effective value for --console.
+    let console = match modded_native_1440 {
+        Some(true) => "series-x",
+        Some(false) => "series-s",
+        None => &s.console_model,
+    };
+    set("VICTORY_MENU_CONSOLE", console.into());
     set("VICTORY_LEAVE_OUT", FACES_FIX_LEAVE_OUT.into());
 
     let dlss_m = s.dlss_mode.trim().to_ascii_lowercase();
@@ -697,7 +714,7 @@ fn start_inner(s: &Settings, sys: &SystemInfo, safe: bool) -> Result<ActiveSessi
         local_timestamp_human(),
         s.exe,
         s.game_dir,
-        s.runner,
+        runner_path.display(),
         s.console_model,
         if s.title_args.trim().is_empty() { "(none)" } else { s.title_args.trim() },
         s.log_level,
@@ -725,7 +742,8 @@ fn start_inner(s: &Settings, sys: &SystemInfo, safe: bool) -> Result<ActiveSessi
     // mods/*.dll into a <game>.viper copy, then run THAT copy through the
     // verified VIctory-NVIDIA runner (DLSS + 2x FG untouched).
     let effective_exe = if s.viper_mods {
-        let blocked = crate::gateshield::enforce_prelaunch_shield(Path::new(&s.game_dir));
+        let game_dir = Path::new(&s.exe).parent().ok_or("The game executable has no parent folder.")?;
+        let blocked = crate::gateshield::enforce_prelaunch_shield(game_dir);
         for (mod_name, reason) in &blocked {
             let _ = writeln!(file, "[GateShield] Auto-disabled {mod_name}: {reason}");
         }
@@ -805,18 +823,6 @@ fn start_inner(s: &Settings, sys: &SystemInfo, safe: bool) -> Result<ActiveSessi
         }
     }
 
-    let mut timer_active = false;
-    if s.timer_1ms {
-        unsafe {
-            set_timer_1ms(true);
-        }
-        timer_active = true;
-    }
-
-    unsafe {
-        set_keep_awake(true);
-    }
-
     Ok(ActiveSession {
         kind: ProcessKind::Game,
         child,
@@ -827,8 +833,8 @@ fn start_inner(s: &Settings, sys: &SystemInfo, safe: bool) -> Result<ActiveSessi
         saw_frames: false,
         parsed_progress: None,
         phase: "Initializing compatibility runner...".into(),
-        timer_active,
-        keep_awake_active: true,
+        timer_active: false,
+        keep_awake_active: false,
         live_telemetry: None,
         window_branded: false,
         window_maximized: false,
@@ -1479,21 +1485,16 @@ pub fn resolve_victory_launch_env(
                 set("VICTORY_VIPER_RETAIL_OK", "1".into());
             }
         }
-        let mods_guard = s.viper_mods && !viper_aware_runner;
-        let native_1440 = if viper_aware_runner && s.viper_mods {
-            s.display_mode.trim() == "2560x1440" && s.console_model.eq_ignore_ascii_case("series-x")
+        let native_1440 = if s.viper_mods {
+            crate::runners::modded_native_1440(s, viper_aware_runner)
         } else {
-            !mods_guard
-            && ((s.console_model.eq_ignore_ascii_case("series-x") && (sys.vram_gb <= 16.5))
-                || s.display_mode.trim() == "2560x1440")
+            (s.console_model.eq_ignore_ascii_case("series-x") && sys.vram_gb <= 16.5)
+                || s.display_mode.trim() == "2560x1440"
         };
         set("VICTORY_NATIVE_1440P", if native_1440 { "1" } else { "0" }.into());
-        set("VICTORY_MENU_RES", if native_1440 { "1440" } else if s.display_mode.trim() == "1920x1080" || mods_guard { "1080" } else { "1440" }.into());
+        set("VICTORY_MENU_RES", if native_1440 || !s.viper_mods && s.display_mode.trim() != "1920x1080" { "1440" } else { "1080" }.into());
         if native_1440 {
             set("VICTORY_OUTPUT", "2560x1440".into());
-        } else if mods_guard {
-            set("VICTORY_OUTPUT", "1920x1080".into());
-            set("VICTORY_MENU_CONSOLE", "series-s".into());
         }
 
         // Uncapped FPS by default (1000 = NONE in F1 menu; never 20 FPS / 50000 us)
@@ -1558,21 +1559,12 @@ pub fn resolve_victory_launch_env(
         }
 
         // ===== ZERO-REGRESSION LOCK: re-apply invariants AFTER runner/victory-settings overrides =====
-        // 0. Modded launch: the F1-saved file may still ask for 1440p; force 1080p class.
-        //    DLSS/FG, frame pacer, texture room and every speed-stack flag stay untouched.
-        if mods_guard {
-            set("VICTORY_NATIVE_1440P", "0".into());
-            set("VICTORY_MENU_RES", "1080".into());
-            set("VICTORY_OUTPUT", "1920x1080".into());
-            set("VICTORY_MENU_CONSOLE", "series-s".into());
-        } else if viper_aware_runner && s.viper_mods {
-            // Patched runner + modded exe: 1440p is allowed, but it requires the
-            // Series X profile. Re-apply after the F1-file override so a stale
-            // series-s entry can never produce the 0x00000001 profile mismatch.
-            set("VICTORY_MENU_CONSOLE", s.console_model.clone());
-            set("VICTORY_NATIVE_1440P", if native_1440 { "1".into() } else { "0".into() });
-            set("VICTORY_MENU_RES", if native_1440 { "1440".into() } else { "1080".into() });
-            set("VICTORY_OUTPUT", if native_1440 { "2560x1440".into() } else { "1920x1080".into() });
+        // Keep the effective console and render size aligned after loading
+        // cached runner settings. The CLI uses the same effective console.
+        if s.viper_mods {
+            set("VICTORY_NATIVE_1440P", if native_1440 { "1" } else { "0" }.into());
+            set("VICTORY_MENU_RES", if native_1440 { "1440" } else { "1080" }.into());
+            set("VICTORY_OUTPUT", if native_1440 { "2560x1440" } else { "1920x1080" }.into());
         }
         if viper_aware_runner {
             set("VICTORY_UI_VIEWPORT", if s.map_reticle_fix { "scene" } else { "output" }.into());
@@ -1620,7 +1612,7 @@ pub fn resolve_victory_launch_env(
         // Never bypass the safe 20-hash Wave64 fallback (green floors / glitter).
         out.retain(|(k, _)| !k.eq_ignore_ascii_case("VICTORY_WAVE_WIDE_FALLBACK_SKIP"));
         // Final centralized pass: Settings always win over stale F1 file entries.
-        sanitize_launch_invariants(&mut out, s, sys);
+        sanitize_launch_invariants(&mut out, s, sys, s.viper_mods.then_some(native_1440));
 
         return out;
     }
@@ -1654,7 +1646,7 @@ pub fn resolve_victory_launch_env(
         }
     }
     drop(set);
-    sanitize_launch_invariants(&mut out, s, sys);
+    sanitize_launch_invariants(&mut out, s, sys, None);
     out
 }
 
@@ -1692,6 +1684,27 @@ mod tests {
     }
 
     #[test]
+    fn patched_runner_uses_series_s_for_modded_1080p_and_series_x_for_1440p() {
+        let mut settings = Settings::default();
+        settings.viper_mods = true;
+        settings.console_model = "series-x".into();
+        let runner = Path::new("runners/victory-nvidia-viper/victory.exe");
+        for (display, console, native) in [
+            ("1920x1080", "series-s", "0"),
+            ("2560x1440", "series-x", "1"),
+        ] {
+            settings.display_mode = display.into();
+            let env = resolve_victory_launch_env(
+                &settings, runner, crate::runners::RunnerKind::Victory, &SystemInfo::default(),
+            );
+            let get = |key| env.iter().find(|(k, _)| k == key).map(|(_, value)| value.as_str());
+            assert_eq!(get("VICTORY_MENU_CONSOLE"), Some(console));
+            assert_eq!(get("VICTORY_NATIVE_1440P"), Some(native));
+            assert_eq!(get("VICTORY_OUTPUT"), Some(display));
+        }
+    }
+
+    #[test]
     fn viper_mods_launch_guards_native_1440p_but_keeps_dlss_fg_pacer_and_speed_stack() {
         let tmp = std::env::temp_dir().join(format!("gm_1440_guard_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1723,8 +1736,7 @@ mod tests {
         assert_eq!(get("VICTORY_NATIVE_1440P"), Some("0"), "MODS ON must never request native 1440p");
         assert_eq!(get("VICTORY_MENU_RES"), Some("1080"));
         assert_eq!(get("VICTORY_OUTPUT"), Some("1920x1080"));
-        // CLI --console comes from Settings, so env must match it (never series-s here).
-        assert_eq!(get("VICTORY_MENU_CONSOLE"), Some("series-x"));
+        assert_eq!(get("VICTORY_MENU_CONSOLE"), Some("series-s"));
         // Untouched invariants.
         assert_eq!(get("VICTORY_DLSS"), Some("1"));
         assert_eq!(get("VICTORY_DLSS_MODE"), Some("quality"));

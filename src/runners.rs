@@ -359,6 +359,13 @@ pub fn is_viper_aware_runner(path: &Path) -> bool {
             .is_some_and(|name| name.eq_ignore_ascii_case("victory-nvidia-viper"))
 }
 
+/// Native 1440p is supported only on the VIper-aware runner with a Series X
+/// profile. Series S is the compatibility profile for modded 1080p.
+pub fn modded_native_1440(s: &Settings, viper_aware: bool) -> bool {
+    viper_aware && s.display_mode.trim() == "2560x1440"
+        && s.console_model.eq_ignore_ascii_case("series-x")
+}
+
 pub fn discover_runners(s: &Settings) -> Vec<DiscoveredRunner> {
     let mut found: Vec<DiscoveredRunner> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
@@ -928,25 +935,12 @@ pub fn sync_to_victory_settings(s: &Settings, runner_path: &Path) -> Result<(), 
         }
     }
 
-    // Modded launch (`<game>.viper`): native 1440p is only known for the
-    // unpatched retail exe. Keep the F1 menu file in 1080p class so the runner
-    // never rejects the patched build; all DLSS/FG/pacer/speed settings remain.
-    // The dedicated VIper-aware runner is patched to accept the modded exe at
-    // 1440p, so it must keep the Series X profile instead of the 1080p guard.
-    let viper_aware = runner_path
-        .to_string_lossy()
-        .to_ascii_lowercase()
-        .contains("victory-nvidia-viper");
-    if s.viper_mods && !viper_aware {
-        set_kv("VICTORY_NATIVE_1440P", "0".into());
-        set_kv("VICTORY_MENU_RES", "1080".into());
-        set_kv("VICTORY_OUTPUT", "1920x1080".into());
-        set_kv("VICTORY_MENU_CONSOLE", "series-s".into());
-    } else if viper_aware {
-        set_kv("VICTORY_MENU_CONSOLE", s.console_model.clone());
-        set_kv("VICTORY_NATIVE_1440P", "1".into());
-        set_kv("VICTORY_MENU_RES", "1440".into());
-        set_kv("VICTORY_OUTPUT", "2560x1440".into());
+    if s.viper_mods {
+        let native_1440 = modded_native_1440(s, is_viper_aware_runner(runner_path));
+        set_kv("VICTORY_MENU_CONSOLE", if native_1440 { "series-x" } else { "series-s" }.into());
+        set_kv("VICTORY_NATIVE_1440P", if native_1440 { "1" } else { "0" }.into());
+        set_kv("VICTORY_MENU_RES", if native_1440 { "1440" } else { "1080" }.into());
+        set_kv("VICTORY_OUTPUT", if native_1440 { "2560x1440" } else { "1920x1080" }.into());
     }
 
     let mut out = String::new();

@@ -213,6 +213,7 @@ pub enum Target {
     ToggleAutoBackupMods,
     EditBindings,
     ModsSubTab(usize),
+    CycleProMenuKey,
     GateShieldRescan,
     GateShieldRemoveMod(usize),
     SuiteToggle(usize),
@@ -436,6 +437,7 @@ pub struct RenderContext<'a> {
     pub settings: &'a Settings,
     pub sys: &'a SystemInfo,
     pub audit: &'a AssetAudit,
+    pub pending_launch: bool,
     pub session: Option<&'a ActiveSession>,
     pub view: usize,
     pub hover: Target,
@@ -497,6 +499,7 @@ pub struct RenderContext<'a> {
     pub viper_update_ready: bool,
     pub mods_sub: usize,
     pub mod_shields: &'a [crate::gateshield::ShieldReport],
+    pub pro_menu_key: &'a str,
     pub suite_mods: &'a [crate::first_party::SuiteModule],
     pub suite_status: &'a str,
     pub market_scroll: usize,
@@ -1184,10 +1187,11 @@ unsafe fn draw_mods_page(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<
     rounded_rect(hdc, r, COL_PANEL, COL_BORDER, 14);
 
     // Header: branding left, four compact actions right (inside the header row).
-    draw_text(hdc, "MOD SUITE", RECT::new(l.header.left + 8, l.header.top, l.header.left + 170, l.header.bottom), ctx.fonts.heading, COL_WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_text(hdc, crate::viper::VIPER_CREDIT, RECT::new(l.header.left + 176, l.header.top + 6, l.repatch_btn.left - 10, l.header.bottom), ctx.fonts.small, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    draw_text(hdc, "MOD STUDIO", RECT::new(l.header.left + 8, l.header.top, l.header.left + 205, l.header.bottom), ctx.fonts.heading, COL_WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text(hdc, crate::viper::VIPER_CREDIT, RECT::new(l.header.left + 210, l.header.top + 6, l.repatch_btn.left - 10, l.header.bottom), ctx.fonts.small, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     draw_button(hdc, l.repatch_btn, "RE-PATCH", ctx.fonts.small_bold, ctx.hover == Target::ViperRepatch, COL_CYAN, Target::ViperRepatch, hits);
-    draw_button(hdc, l.folder_btn, "MODS FOLDER", ctx.fonts.small_bold, ctx.hover == Target::ViperOpenModsDir, COL_CYAN, Target::ViperOpenModsDir, hits);
+    let game_configured = ctx.settings.viper_game_dir().is_some();
+    draw_button(hdc, l.folder_btn, if game_configured { "MODS FOLDER" } else { "SELECT GAME" }, ctx.fonts.small_bold, ctx.hover == Target::ViperOpenModsDir, COL_CYAN, Target::ViperOpenModsDir, hits);
     draw_button(hdc, l.check_btn, "CHECK VIPER", ctx.fonts.small_bold, ctx.hover == Target::ViperCheckUpdate, COL_EMERALD, Target::ViperCheckUpdate, hits);
     draw_button(hdc, l.rollback_btn, "ROLLBACK", ctx.fonts.small_bold, ctx.hover == Target::ViperRollback, COL_AMBER, Target::ViperRollback, hits);
 
@@ -1199,25 +1203,27 @@ unsafe fn draw_mods_page(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<
     draw_pill(hdc, l.kbm_pill, kbm_lbl, ctx.fonts.small_bold, if ctx.settings.game_kbm { COL_PANEL } else { COL_EMERALD_BG }, if ctx.settings.game_kbm { COL_MUTED } else { COL_EMERALD }, if ctx.settings.game_kbm { COL_BORDER } else { COL_EMERALD });
     hits.push((l.mods_pill, Target::ToggleViper));
     hits.push((l.kbm_pill, Target::ToggleGameKbm));
-    let ready = crate::viper::patch_is_current(std::path::Path::new(&ctx.settings.exe)) && !ctx.repatch_needed;
-    draw_pill(hdc, l.patched_pill, if ready { "✓ PATCHED & READY" } else { "RE-PATCH NEEDED" }, ctx.fonts.small_bold, if ready { COL_EMERALD_BG } else { COL_AMBER_BG }, if ready { COL_EMERALD } else { COL_AMBER }, if ready { COL_EMERALD } else { COL_AMBER });
+    let ready = !ctx.repatch_needed;
+    draw_pill(hdc, l.patched_pill, if !game_configured { "SELECT GAME" } else if ready { "✓ PATCHED & READY" } else { "PATCH ON LAUNCH" }, ctx.fonts.small_bold, if ready { COL_EMERALD_BG } else { COL_AMBER_BG }, if ready { COL_EMERALD } else { COL_AMBER }, if ready { COL_EMERALD } else { COL_AMBER });
 
     // LEFT COLUMN — INSTALLED / FIRST-PARTY SUITE with bounded paging.
     rounded_rect(hdc, l.left_col, COL_SIDEBAR, COL_BORDER, 12);
     let active_cnt = ctx.mods.iter().filter(|m| m.enabled).count();
     let inst_lbl = format!("INSTALLED ({active_cnt}/{})", ctx.mods.len());
-    let mkt_lbl = format!("SUITE ({})", ctx.suite_mods.len());
+    let mkt_lbl = "FIRST-PARTY";
     draw_pill(hdc, l.subtab_installed, &inst_lbl, ctx.fonts.small_bold, if ctx.mods_sub == 0 { COL_CYAN_BG } else { COL_PANEL }, if ctx.mods_sub == 0 { COL_CYAN } else { COL_MUTED }, if ctx.mods_sub == 0 { COL_CYAN } else { COL_BORDER });
-    draw_pill(hdc, l.subtab_market, &mkt_lbl, ctx.fonts.small_bold, if ctx.mods_sub == 1 { COL_CYAN_BG } else { COL_PANEL }, if ctx.mods_sub == 1 { COL_CYAN } else { COL_MUTED }, if ctx.mods_sub == 1 { COL_CYAN } else { COL_BORDER });
+    draw_pill(hdc, l.subtab_market, mkt_lbl, ctx.fonts.small_bold, if ctx.mods_sub == 1 { COL_CYAN_BG } else { COL_PANEL }, if ctx.mods_sub == 1 { COL_CYAN } else { COL_MUTED }, if ctx.mods_sub == 1 { COL_CYAN } else { COL_BORDER });
     hits.push((l.subtab_installed, Target::ModsSubTab(0)));
     hits.push((l.subtab_market, Target::ModsSubTab(1)));
-    draw_button(hdc, l.page_prev, "◀", ctx.fonts.small_bold, ctx.hover == Target::SuitePagePrev, COL_CYAN, Target::SuitePagePrev, hits);
-    draw_button(hdc, l.page_next, "▶", ctx.fonts.small_bold, ctx.hover == Target::SuitePageNext, COL_CYAN, Target::SuitePageNext, hits);
-    draw_text(hdc, &format!("PAGE {} / {}  ·  WHEEL TO SCROLL", start / page_size + 1, pages), l.page_label, ctx.fonts.small, COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if pages > 1 {
+        draw_button(hdc, l.page_prev, "◀", ctx.fonts.small_bold, ctx.hover == Target::SuitePagePrev, COL_CYAN, Target::SuitePagePrev, hits);
+        draw_button(hdc, l.page_next, "▶", ctx.fonts.small_bold, ctx.hover == Target::SuitePageNext, COL_CYAN, Target::SuitePageNext, hits);
+        draw_text(hdc, &format!("PAGE {} / {}  ·  WHEEL TO SCROLL", start / page_size + 1, pages), l.page_label, ctx.fonts.small, COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
 
     if ctx.mods_sub == 0 {
         if ctx.mods.is_empty() {
-            draw_text(hdc, "No .dll mods installed yet — switch to FIRST-PARTY SUITE or open MODS FOLDER.", RECT::new(l.left_col.left + 14, l.left_col.top + 80, l.left_col.right - 14, l.left_col.top + 118), ctx.fonts.small, COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_text(hdc, if game_configured { "No installed modules. Open the mods folder to add one." } else { "Select your game executable to find its installed mods." }, RECT::new(l.left_col.left + 14, l.left_col.top + 80, l.left_col.right - 14, l.left_col.top + 118), ctx.fonts.small, COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         for (page_i, item) in ctx.mods.iter().skip(start).take(page_size).enumerate() {
             let i = start + page_i;
@@ -1229,7 +1235,7 @@ unsafe fn draw_mods_page(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<
             let is_bad = shield.is_some_and(|s| matches!(s.verdict, crate::gateshield::ShieldVerdict::BlockedSecurity | crate::gateshield::ShieldVerdict::BrokenAbi));
             rounded_rect(hdc, row, COL_PANEL, if is_bad { COL_CORAL } else { COL_BORDER }, 10);
             let (title, fallback_sub) = if item.name.to_ascii_lowercase().contains("gm_pro_menu") {
-                ("Game Master Pro Menu", "Menyoo-style menu · A-Z sorted guns & cars · 8 saved spots · Tab / F4")
+                ("Game Master Pro Menu", "Vehicles, outfits, favorites and quick travel")
             } else if item.name.to_ascii_lowercase().contains("viper_trainer") {
                 ("VIper Stock Trainer", "Upstream default trainer — keep OFF while Pro Menu is active")
             } else {
@@ -1255,20 +1261,46 @@ unsafe fn draw_mods_page(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<
             hits.push((pill, Target::ViperToggleMod(i)));
         }
     } else {
-        let game_dir_p = std::path::Path::new(&ctx.settings.game_dir);
+
         for (page_i, module) in ctx.suite_mods.iter().skip(start).take(page_size).enumerate() {
             let i = start + page_i;
             let row = l.mod_rows[page_i];
-            let pill = l.mod_pills[page_i];
-            let shield_r = l.mod_shield_pills[page_i];
-            let (enabled, status) = crate::first_party::module_status(game_dir_p, module);
+            let (enabled, status) = ctx.mods.iter().zip(ctx.mod_shields)
+                .filter(|(item, _)| item.name.eq_ignore_ascii_case(module.file_name))
+                .max_by_key(|(item, _)| item.enabled)
+                .map(|(item, report)| (item.enabled, crate::first_party::status_from_report(report)))
+                .unwrap_or((false, crate::first_party::GateStatus::NotInstalled));
             let blocked = status.is_blocked();
             let missing = matches!(status, crate::first_party::GateStatus::NotInstalled);
-            rounded_rect(hdc, row, COL_PANEL, if blocked { COL_CORAL } else { COL_BORDER }, 10);
-            let title_line = format!("{}  ·  by {}", module.name, module.author);
-            draw_text(hdc, &title_line, RECT::new(row.left + 12, row.top + 8, shield_r.left - 8, row.top + 30), ctx.fonts.body_bold, COL_WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            let sub_line = format!("{}  ·  {}", module.description, module.capabilities.join(" · "));
-            draw_text(hdc, &sub_line, RECT::new(row.left + 12, row.top + 31, shield_r.left - 8, row.bottom - 8), ctx.fonts.small, COL_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let subtitle = if !game_configured {
+                "Select your game to detect this menu."
+            } else if missing {
+                "Place gm_pro_menu.dll in the game's mods folder."
+            } else {
+                "Vehicles, outfits, favorites and quick travel."
+            };
+            let spotlight = ctx.suite_mods.len() == 1 && l.left_col.bottom - row.top >= 200;
+            let (pill, shield_r) = if spotlight {
+                let card = RECT::new(row.left, row.top, row.right, row.top + 168);
+                rounded_rect(hdc, card, COL_PANEL, if blocked { COL_CORAL } else { COL_PINK }, 12);
+                let interior = RECT::new(card.left + 4, card.top + 4, card.right - 4, card.bottom - 4);
+                fill_gradient(hdc, interior, rgb(28, 19, 44), COL_PANEL, false);
+                fill_gradient(hdc, RECT::new(card.left + 16, card.top + 10, card.left + 100, card.top + 13), COL_PINK, COL_CYAN, false);
+                let shield = RECT::new(card.right - 124, card.top + 22, card.right - 16, card.top + 48);
+                draw_text(hdc, module.name, RECT::new(card.left + 16, card.top + 21, shield.left - 10, card.top + 57), ctx.fonts.heading, COL_WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                draw_text(hdc, subtitle, RECT::new(card.left + 16, card.top + 63, card.right - 16, card.top + 89), ctx.fonts.body, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                if !missing && !blocked {
+                    let state = if enabled { "Installed · Enabled" } else { "Installed · Disabled" };
+                    draw_text(hdc, state, RECT::new(card.left + 16, card.top + 117, card.right - 160, card.top + 145), ctx.fonts.small_bold, if enabled { COL_EMERALD } else { COL_MUTED }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                }
+                (RECT::new(card.right - 146, card.top + 112, card.right - 16, card.top + 149), shield)
+            } else {
+                let shield = l.mod_shield_pills[page_i];
+                rounded_rect(hdc, row, COL_PANEL, if blocked { COL_CORAL } else { COL_BORDER }, 10);
+                draw_text(hdc, module.name, RECT::new(row.left + 12, row.top + 8, shield.left - 8, row.top + 30), ctx.fonts.body_bold, COL_WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                draw_text(hdc, subtitle, RECT::new(row.left + 12, row.top + 31, shield.left - 8, row.bottom - 8), ctx.fonts.small, COL_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                (l.mod_pills[page_i], shield)
+            };
             let (sbg, sfg) = match &status {
                 crate::first_party::GateStatus::NotInstalled => (COL_PANEL, COL_DIM),
                 crate::first_party::GateStatus::VerifiedSafe(_) => (COL_EMERALD_BG, COL_EMERALD),
@@ -1279,14 +1311,16 @@ unsafe fn draw_mods_page(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<
             let (lbl, bg, fg) = if blocked {
                 ("BLOCKED", COL_CORAL_BG, COL_CORAL)
             } else if missing {
-                ("MISSING", COL_PANEL, COL_MUTED)
+                (if game_configured { "OPEN FOLDER" } else { "SELECT GAME" }, COL_CYAN_BG, COL_CYAN)
             } else if enabled {
                 ("DISABLE", COL_EMERALD_BG, COL_EMERALD)
             } else {
                 ("ENABLE", COL_CYAN_BG, COL_CYAN)
             };
             draw_pill(hdc, pill, lbl, ctx.fonts.small_bold, bg, fg, fg);
-            hits.push((pill, Target::SuiteToggle(i)));
+            if !blocked {
+                hits.push((pill, if missing { Target::ViperOpenModsDir } else { Target::SuiteToggle(i) }));
+            }
         }
         let credit_y = l.left_col.bottom - 26;
         let credit_lbl = if ctx.suite_status.is_empty() { crate::first_party::SUITE_CREDIT } else { ctx.suite_status };
@@ -1297,11 +1331,11 @@ unsafe fn draw_mods_page(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<
     rounded_rect(hdc, l.guide_card, COL_SIDEBAR, COL_BORDER, 12);
     draw_text(hdc, "60% KEYBOARD CONTROLS & SAFETY", RECT::new(l.guide_card.left + 12, l.guide_card.top + 8, l.guide_card.right - 12, l.guide_card.top + 36), ctx.fonts.small_bold, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     let keys = [
-        ("Tab", "Open / Close"),
+        (ctx.pro_menu_key, "Open / Close"),
         ("W / S", "Up / Down"),
         ("A / D", "Page"),
         ("Enter", "Select"),
-        ("Backspace", "Back"),
+        ("Esc / Backspace", "Back"),
         ("F", "Star / Unstar Favorite"),
         ("Shift", "Nitro"),
         (",", "Flip / Repair"),
@@ -1315,7 +1349,14 @@ unsafe fn draw_mods_page(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<
             rounded_rect(hdc, row, COL_PANEL, COL_PANEL, 4);
         }
         draw_text(hdc, action, RECT::new(row.left + 8, row.top, l.guide_keys[i].left - 8, row.bottom), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        draw_text(hdc, key, l.guide_keys[i], ctx.fonts.small_bold, COL_PINK, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        let can_change_key = i == 0 && !ctx.pending_launch && ctx.session.is_none()
+            && ctx.mods.iter().any(|item| item.name.eq_ignore_ascii_case("gm_pro_menu.dll"));
+        if can_change_key {
+            draw_button(hdc, l.guide_keys[i], &format!("{key}  ›"), ctx.fonts.small_bold,
+                ctx.hover == Target::CycleProMenuKey, COL_PINK, Target::CycleProMenuKey, hits);
+        } else {
+            draw_text(hdc, key, l.guide_keys[i], ctx.fonts.small_bold, COL_PINK, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
     }
     rounded_rect(hdc, l.backup_row, COL_PANEL, COL_BORDER, 8);
     draw_text(hdc, "Auto-Backup Saves Before Mods", RECT::new(l.backup_row.left + 10, l.backup_row.top, l.backup_pill.left - 8, l.backup_row.bottom), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -1328,7 +1369,7 @@ unsafe fn draw_mods_page(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<
     let summary = crate::gateshield::summary_line(ctx.mod_shields);
     draw_text(hdc, &summary, RECT::new(l.shield_rescan.right + 8, l.shield_row.top, l.shield_pill.left - 8, l.shield_row.bottom), ctx.fonts.small, if blocked { COL_CORAL } else { COL_TEXT }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     draw_pill(hdc, l.shield_pill, if blocked { "REVIEW" } else { "PROTECTED" }, ctx.fonts.small_bold, if blocked { COL_CORAL_BG } else { COL_EMERALD_BG }, if blocked { COL_CORAL } else { COL_EMERALD }, if blocked { COL_CORAL } else { COL_EMERALD });
-    draw_text(hdc, "Edit mods\\gm_pro_menu.toml for favorites & spawn prefs.", l.footer_tip, ctx.fonts.small, COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    draw_text(hdc, "Click the menu key to cycle Tab, Home and End.", l.footer_tip, ctx.fonts.small, COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
 unsafe fn draw_shortcuts_overlay(hdc: HDC, w: c_int, h: c_int, ctx: &RenderContext, hits: &mut Vec<(RECT, Target)>) {
@@ -1597,7 +1638,9 @@ unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
     } else {
         fill_gradient(hdc, play_in, COL_PINK, COL_ORANGE, false);
     }
-    let play_lbl = if let Some(sess) = ctx.session {
+    let play_lbl = if ctx.pending_launch {
+        "STARTING…".into()
+    } else if let Some(sess) = ctx.session {
         let secs = sess.started_at.elapsed().as_secs();
         format!("■  STOP GAME ({:02}:{:02})", secs / 60, secs % 60)
     } else {
@@ -1617,7 +1660,7 @@ unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
     );
     draw_text(hdc, &play_lbl, RECT::new(play_r.left + 14, play_r.top + 10, play_r.right - 14, play_r.top + 52), ctx.fonts.title, COL_WHITE, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     draw_text(hdc, &play_sub, RECT::new(play_r.left + 14, play_r.top + 50, play_r.right - 14, play_r.bottom - 10), ctx.fonts.small_bold, rgb(255, 232, 240), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    hits.push((play_r, Target::LaunchOrStop));
+    if !ctx.pending_launch { hits.push((play_r, Target::LaunchOrStop)); }
 
     let prep_prog = ctx.session.as_ref().filter(|s| s.kind == crate::launcher::ProcessKind::Prepare).map(|s| s.parsed_progress.unwrap_or(2));
     let cache_ready = ctx.audit.shader_cache_ready && !needs_refresh && !ctx.cache_hash_mismatch;

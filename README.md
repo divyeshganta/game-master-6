@@ -64,12 +64,14 @@ The MODS tab lists locally installed modules and the built-in First-Party Suite 
 |---|---|
 | Open / close menu | Tab |
 | Navigate / page | W / S and A / D |
-| Select / back | Enter / Backspace |
+| Select / back | Enter / Esc or Backspace |
 | Star / unstar the selected favorite | F |
 | Nitro | Shift |
 | Flip / repair | `,` |
 | Favorite car / weapon | `-` / `0` |
 | Panic fix | `9` |
+
+Click the current menu key in Mod Studio to cycle Tab, Home and End. The new key takes effect on the next modded launch.
 
 **GAME KBM: OFF** leaves the keyboard available for the mod menu while you play with a controller. The auto-backup option takes a save snapshot before a modded launch.
 

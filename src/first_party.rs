@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use crate::gateshield::{scan_mod_file, ShieldReport, ShieldVerdict};
 
 /// Footer credit. No remote source is advertised or contacted.
-pub const SUITE_CREDIT: &str = "First-Party Suite - built and shipped with Game Master";
+pub const SUITE_CREDIT: &str = "Game Master first-party module for VIper";
 
 /// One first-party module. All metadata is `&'static str` so the catalog can be
 /// a compile-time constant: nothing here can be populated from a remote source.
@@ -37,11 +37,11 @@ pub const FIRST_PARTY_SUITE: &[SuiteModule] = &[
         name: "Game Master Pro Menu",
         author: "Game Master",
         description:
-            "Menyoo-style in-game menu with A-Z sorted guns and cars, eight saved spots, and favorites / spawn preferences.",
+            "In-game suite for vehicles, weapons, outfits, favorites and eight quick travel spots.",
         capabilities: &[
             "A-Z sorted weapons & vehicles",
             "8 quick travel spots",
-            "Tab / F4 menu toggle",
+            "Configurable menu key (Tab by default)",
             "Favorites & spawn preferences",
         ],
         file_name: "gm_pro_menu.dll",
@@ -154,6 +154,68 @@ pub fn set_enabled(
     Ok(to)
 }
 
+const MENU_KEY_CHOICES: &[&str] = &["Tab", "Home", "End"];
+
+fn menu_key_line(text: &str) -> Option<(usize, &str)> {
+    let mut in_mod = false;
+    for (index, line) in text.lines().enumerate() {
+        let code = line.split('#').next().unwrap_or("").trim().trim_start_matches('\u{feff}');
+        if code.starts_with('[') {
+            in_mod = code == "[mod]";
+        } else if in_mod {
+            if let Some((key, value)) = code.split_once('=') {
+                if key.trim() == "menu_key" {
+                    return Some((index, value.trim().trim_matches(['"', '\''])));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn pro_menu_key(mods_dir: &Path) -> String {
+    let text = fs::read_to_string(mods_dir.join("gm_pro_menu.toml")).unwrap_or_default();
+    menu_key_line(&text).map(|(_, key)| key).filter(|key| !key.is_empty()).unwrap_or("Tab").into()
+}
+
+fn with_menu_key(text: &str, key: &str) -> String {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let setting = format!("menu_key = \"{key}\"");
+    if let Some((index, _)) = menu_key_line(text) {
+        let comment = lines[index].split_once('#').map(|(_, comment)| format!(" #{comment}")).unwrap_or_default();
+        lines[index] = setting + &comment;
+    } else if let Some(index) = lines.iter().position(|line| {
+        line.split('#').next().unwrap_or("").trim().trim_start_matches('\u{feff}') == "[mod]"
+    }) {
+        lines.insert(index + 1, setting);
+    } else {
+        if !lines.is_empty() { lines.push(String::new()); }
+        lines.extend(["[mod]".into(), setting]);
+    }
+    lines.push(String::new());
+    lines.join(newline)
+}
+
+pub fn cycle_pro_menu_key(mods_dir: &Path) -> Result<&'static str, String> {
+    let path = mods_dir.join("gm_pro_menu.toml");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("Could not read the Pro Menu config: {error}")),
+    };
+    let current = menu_key_line(&text).map(|(_, key)| key).unwrap_or("Tab");
+    let next = MENU_KEY_CHOICES.iter().position(|key| key.eq_ignore_ascii_case(current))
+        .map_or(MENU_KEY_CHOICES[0], |index| MENU_KEY_CHOICES[(index + 1) % MENU_KEY_CHOICES.len()]);
+    let updated = with_menu_key(&text, next);
+    let temporary = mods_dir.join(format!("gm_pro_menu.{}.tmp", std::process::id()));
+    if let Err(error) = fs::write(&temporary, updated).and_then(|_| fs::rename(&temporary, &path)) {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("Could not save the Pro Menu key: {error}"));
+    }
+    Ok(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +237,27 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn menu_key_changes_preserve_favorites_and_other_sections() {
+        let text = "# controls\r\n[mod]\r\nmenu_key = \"Tab\" # layout\r\nfavorite_cars = \"example\"\r\n[other]\r\nmenu_key = \"F4\"\r\n";
+        let updated = with_menu_key(text, "Home");
+        assert_eq!(menu_key_line(&updated).map(|(_, key)| key), Some("Home"));
+        assert!(updated.contains("menu_key = \"Home\" # layout\r\n"));
+        assert!(updated.contains("favorite_cars = \"example\"\r\n[other]\r\nmenu_key = \"F4\""));
+        assert_eq!(with_menu_key("[mod]\n[other]\n", "End"), "[mod]\nmenu_key = \"End\"\n[other]\n");
+    }
+
+    #[test]
+    fn menu_key_cycle_updates_the_local_toml_file() {
+        let dir = fresh_dir("menu_key");
+        assert_eq!(pro_menu_key(&dir), "Tab");
+        for key in ["Home", "End", "Tab"] {
+            assert_eq!(cycle_pro_menu_key(&dir).unwrap(), key);
+            assert_eq!(pro_menu_key(&dir), key);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

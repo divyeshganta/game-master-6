@@ -769,6 +769,17 @@ impl Settings {
         self.display_mode_label()
     }
 
+    /// VIper reads mods beside the executable it patches. A configured data
+    /// folder can be used to inspect mods before an executable is selected.
+    pub fn viper_game_dir(&self) -> Option<&Path> {
+        let exe = Path::new(&self.exe);
+        if exe.is_absolute() && exe.is_file() {
+            return exe.parent();
+        }
+        let dir = Path::new(&self.game_dir);
+        (dir.is_absolute() && dir.is_dir()).then_some(dir)
+    }
+
     pub fn resolved_runner(&self) -> PathBuf {
         let p = Path::new(self.runner.trim());
         if p.is_absolute() {

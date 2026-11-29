@@ -29,11 +29,18 @@ const MIN_W: c_int = 1080;
 const MIN_H: c_int = 680;
 const TIMER_ID: usize = 1;
 
+struct PendingLaunch {
+    result: Receiver<Result<ActiveSession, String>>,
+    safe: bool,
+    timer_1ms: bool,
+}
+
 struct AppState {
     settings: Settings,
     sys: SystemInfo,
     audit: AssetAudit,
     session: Option<ActiveSession>,
+    pending_launch: Option<PendingLaunch>,
     view: usize,
     diag_sub: usize,
     settings_sub: usize,
@@ -112,6 +119,7 @@ struct AppState {
     viper_status: String,
     mods_sub: usize,
     mod_shields: Vec<crate::gateshield::ShieldReport>,
+    pro_menu_key: String,
     suite_mods: Vec<crate::first_party::SuiteModule>,
     suite_status: String,
     market_scroll: usize,
@@ -148,7 +156,7 @@ impl AppState {
     }
 
     fn refresh_diagnostics(&mut self, rescan_size: bool) {
-        if self.session.is_some() {
+        if self.session.is_some() || self.pending_launch.is_some() {
             return;
         }
         let (prev_gpu, prev_drv, prev_vram) = (self.sys.gpu_name.clone(), self.sys.gpu_driver.clone(), self.sys.vram_gb);
@@ -160,8 +168,7 @@ impl AppState {
         self.runners = discover_runners(&self.settings);
         self.backup_count = saves::count_backups();
         self.save_snapshots = saves::list_save_snapshots();
-        self.mods = game_mods(&self.settings.game_dir);
-        self.mod_count = self.mods.len();
+        self.refresh_mod_inventory();
         let installed: Vec<String> = self
             .runners
             .iter()
@@ -198,6 +205,15 @@ impl AppState {
         if rescan_size {
             self.start_size_scan();
         }
+    }
+
+    fn refresh_mod_inventory(&mut self) {
+        self.mods = game_mods(&self.settings);
+        self.mod_shields = scan_mod_shields(&self.mods);
+        self.mod_count = self.mods.len();
+        self.pro_menu_key = self.settings.viper_game_dir().map(crate::viper::mods_dir)
+            .map(|dir| crate::first_party::pro_menu_key(&dir)).unwrap_or_else(|| "Tab".into());
+        self.repatch_needed = !crate::viper::patch_is_current(Path::new(&self.settings.exe));
     }
 
     fn start_size_scan(&mut self) {
@@ -357,10 +373,10 @@ unsafe fn state_ptr(hwnd: HWND) -> *mut AppState {
 }
 
 /// Mods installed in the game folder (VIper's active `mods\` directory).
-fn game_mods(game_dir: &str) -> Vec<saves::ModItem> {
-    crate::viper::scan_mods(std::path::Path::new(game_dir))
+fn game_mods(settings: &Settings) -> Vec<saves::ModItem> {
+    let Some(game_dir) = settings.viper_game_dir() else { return Vec::new() };
+    crate::viper::scan_mods(game_dir)
         .into_iter()
-        .take(12)
         .map(|m| saves::ModItem {
             name: m.name,
             enabled: m.enabled,
@@ -449,6 +465,9 @@ fn launch_backup(s: &Settings) -> LaunchBackup {
 
 unsafe fn handle_launch_or_stop(hwnd: HWND) {
     let st = state(hwnd);
+    if st.pending_launch.is_some() {
+        return;
+    }
     if let Some(mut sess) = st.session.take() {
         let kind = sess.kind;
         launcher::stop(&mut sess);
@@ -473,107 +492,103 @@ unsafe fn handle_launch_or_stop(hwnd: HWND) {
     if !ensure_runner_or_redirect(st, hwnd) {
         return;
     }
-    // ONE backup per launch: modded launches use the auto-premod snapshot only;
-    // every other launch uses the regular saves-* snapshot. Never both.
-    match launch_backup(&st.settings) {
-        LaunchBackup::Regular => {
-            let _ = saves::backup_saves();
-            st.backup_count = saves::count_backups();
-        }
-        LaunchBackup::AutoPremod => {
-            // Snapshot the save vault on a background worker (never the UI thread).
-            std::thread::Builder::new()
-                .name("gm-premod-backup".into())
-                .spawn(|| match crate::saves::auto_backup_before_mods() {
-                    Ok(p) => crate::viper::log_launch_failure(&format!("auto-premod backup: {}", p.display())),
-                    Err(e) => crate::viper::log_launch_failure(&format!("auto-premod backup failed: {e}")),
-                })
-                .ok();
-        }
-        LaunchBackup::None => {}
-    }
     // AUTO (THIS PC): resolve NVIDIA generation + VRAM tiering before launch.
     if st.settings.active_preset.eq_ignore_ascii_case("auto") || st.settings.active_preset.is_empty() {
         let _ = crate::presets::apply_adaptive_preset(&mut st.settings, crate::presets::PresetKind::Auto, &st.sys);
     }
-    match launcher::start(&st.settings, &st.sys) {
-        Ok(sess) => {
-            st.last_crash = None;
-            st.recovery = None;
-            st.status_text = "RUNNING".into();
-            st.status_kind = StatusKind::Running;
-            st.log_lines = vec![format!("Started EDITION VI runner -> {}", sess.log_path.display())];
-            st.log_scroll = 0;
-            st.session = Some(sess);
-            st.recent_logs = list_recent_logs(12);
-            st.selected_log = 0;
-            st.set_toast("Launched EDITION VI");
-            st.fps_history.clear();
-            if st.settings.hud_overlay {
-                if let Some(ref mut hud) = st.hud {
-                    hud.set_mode(st.settings.hud_mode);
-                    hud.set_corner(st.settings.hud_corner);
-                    let rname = st.settings.resolved_runner().file_name().and_then(|s| s.to_str()).unwrap_or("runner").to_string();
-                    hud.update(&format!("EDITION VI · {rname} · STARTING..."), rgb(0, 240, 255));
-                }
-            }
-            KillTimer(hwnd, TIMER_ID);
-            SetTimer(hwnd, TIMER_ID, 500, None);
-            if st.settings.zero_overhead {
-                ShowWindow(hwnd, SW_MINIMIZE);
+    begin_launch(hwnd, false);
+}
+
+unsafe fn handle_safe_launch(hwnd: HWND) {
+    let st = state(hwnd);
+    if st.session.is_none() && st.pending_launch.is_none() && ensure_runner_or_redirect(st, hwnd) {
+        begin_launch(hwnd, true);
+    }
+}
+
+unsafe fn begin_launch(hwnd: HWND, safe: bool) {
+    let st = state(hwnd);
+    let settings = st.settings.clone();
+    let system = st.sys.clone();
+    let timer_1ms = settings.timer_1ms;
+    let (tx, result) = channel();
+
+    match thread::Builder::new().name("gm-launch".into()).spawn(move || {
+        if !safe {
+            let backup = match launch_backup(&settings) {
+                LaunchBackup::Regular => saves::backup_saves().map(|_| ()),
+                LaunchBackup::AutoPremod => saves::auto_backup_before_mods().map(|_| ()),
+                LaunchBackup::None => Ok(()),
+            };
+            if let Err(error) = backup {
+                crate::viper::log_launch_failure(&format!("Pre-launch backup failed: {error}"));
             }
         }
-        Err(e) => {
+        let launch = if safe { launcher::start_safe } else { launcher::start };
+        let _ = tx.send(launch(&settings, &system));
+    }) {
+        Ok(_) => {
+            st.pending_launch = Some(PendingLaunch { result, safe, timer_1ms });
+            st.recovery = None;
+            st.last_crash = None;
+            st.status_text = "STARTING RUNNER".into();
+            st.status_kind = StatusKind::Preparing;
+        }
+        Err(error) => {
             st.status_text = "LAUNCH BLOCKED".into();
             st.status_kind = StatusKind::Error;
-            show_msg(hwnd, &e, "Cannot Launch EDITION VI", MB_ICONWARNING | MB_OK);
+            st.set_toast(format!("Could not start launch worker: {error}"));
         }
     }
     redraw(hwnd);
 }
 
-/// Crash auto-recovery button: stock runner + 1080p guard, mods off.
-/// Deliberately does NOT back up saves, apply/save a preset, or write the
-/// runner's `victory-settings.txt` profile — the user's saved state is untouched.
-unsafe fn handle_safe_launch(hwnd: HWND) {
-    let st = state(hwnd);
-    if st.session.is_some() {
-        return;
-    }
-    st.recovery = None;
-    if !ensure_runner_or_redirect(st, hwnd) {
-        return;
-    }
-    match launcher::start_safe(&st.settings, &st.sys) {
-        Ok(sess) => {
-            st.last_crash = None;
-            st.status_text = "SAFE RUNNING".into();
-            st.status_kind = StatusKind::Running;
-            st.log_lines = vec![format!("Started stock runner (1080p, no mods) -> {}", sess.log_path.display())];
+unsafe fn poll_pending_launch(hwnd: HWND, st: &mut AppState) -> bool {
+    let Some(pending) = st.pending_launch.as_ref() else { return false };
+    let result = match pending.result.try_recv() {
+        Ok(result) => result,
+        Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("The launch worker stopped unexpectedly.".into()),
+    };
+    let safe = pending.safe;
+    let timer_1ms = pending.timer_1ms;
+    st.pending_launch = None;
+    st.backup_count = saves::count_backups();
+    match result {
+        Ok(mut session) => {
+            session.activate_game_hooks(timer_1ms);
+            st.status_text = "WAITING FOR GAME WINDOW".into();
+            st.status_kind = StatusKind::Preparing;
+            st.log_lines = vec![format!("Runner log: {}", session.log_path.display())];
             st.log_scroll = 0;
-            st.session = Some(sess);
             st.recent_logs = list_recent_logs(12);
             st.selected_log = 0;
-            st.set_toast("Safe launch: stock runner · 1080p · profile unchanged");
             st.fps_history.clear();
+            if !safe && st.settings.hud_overlay {
+                if let Some(hud) = st.hud.as_mut() {
+                    hud.set_mode(st.settings.hud_mode);
+                    hud.set_corner(st.settings.hud_corner);
+                }
+            }
+            st.session = Some(session);
             KillTimer(hwnd, TIMER_ID);
             SetTimer(hwnd, TIMER_ID, 500, None);
-            if st.settings.zero_overhead {
-                ShowWindow(hwnd, SW_MINIMIZE);
-            }
         }
-        Err(e) => {
-            st.status_text = "SAFE LAUNCH BLOCKED".into();
+        Err(error) => {
+            st.status_text = "LAUNCH BLOCKED".into();
             st.status_kind = StatusKind::Error;
-            st.set_toast(&e);
-            crate::viper::log_launch_failure(&format!("SAFE LAUNCH: {e}"));
+            crate::viper::log_launch_failure(&error);
+            st.set_toast(error);
         }
     }
-    redraw(hwnd);
+    true
 }
 
 unsafe fn handle_prepare(hwnd: HWND) {
     let st = state(hwnd);
+    if st.pending_launch.is_some() {
+        return;
+    }
     if st.session.is_some() {
         show_msg(
             hwnd,
@@ -648,6 +663,9 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
         Target::None => {}
         Target::Nav(idx) => {
             st.view = idx;
+            if idx == 1 && st.pending_launch.is_none() && st.session.is_none() {
+                st.refresh_mod_inventory();
+            }
             if idx != 4 {
                 st.tuning_scroll = 0;
             }
@@ -1107,6 +1125,11 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             }) {
                 let st = state(hwnd);
                 st.settings.exe = p;
+                if !Path::new(&st.settings.game_dir).is_dir() {
+                    if let Some(parent) = st.settings.viper_game_dir() {
+                        st.settings.game_dir = parent.to_string_lossy().into_owned();
+                    }
+                }
                 st.save_settings("Game executable updated");
                 redraw(hwnd);
             }
@@ -1900,11 +1923,11 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             redraw(hwnd);
         }
         Target::ToggleMod(idx) => {
+            if st.pending_launch.is_some() || st.session.is_some() { return; }
             if let Some(m) = st.mods.get(idx).cloned() {
                 match saves::toggle_mod(&m.path) {
                     Ok(en) => {
-                        st.mods = game_mods(&st.settings.game_dir);
-                        st.mod_count = st.mods.len();
+                        st.refresh_mod_inventory();
                         st.set_toast(format!("{} {}", if en { "Enabled" } else { "Disabled" }, m.name));
                     }
                     Err(e) => {
@@ -2457,6 +2480,11 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             redraw(hwnd);
         }
         Target::ViperRepatch => {
+            if st.pending_launch.is_some() || st.session.is_some() {
+                st.set_toast("Stop the runner before changing installed mods.");
+                redraw(hwnd);
+                return;
+            }
             let exe = std::path::PathBuf::from(&st.settings.exe);
             crate::viper::kill_stray_viper();
             match crate::viper::repatch(&exe) {
@@ -2475,13 +2503,27 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             redraw(hwnd);
         }
         Target::ViperOpenModsDir => {
-            let dir = crate::viper::mods_dir(std::path::Path::new(&st.settings.game_dir));
-            let _ = std::fs::create_dir_all(&dir);
-            open_path(hwnd, &dir);
+            if let Some(game_dir) = st.settings.viper_game_dir() {
+                let dir = crate::viper::mods_dir(game_dir);
+                match std::fs::create_dir_all(&dir) {
+                    Ok(()) => open_path(hwnd, &dir),
+                    Err(error) => {
+                        st.set_toast(format!("Could not open mods folder: {error}"));
+                        redraw(hwnd);
+                    }
+                }
+            } else {
+                handle_click(hwnd, Target::BrowseExe);
+            }
         }
         Target::ViperToggleMod(idx) => {
-            let mods = crate::viper::scan_mods(std::path::Path::new(&st.settings.game_dir));
-            if let Some(m) = mods.get(idx) {
+            if st.pending_launch.is_some() || st.session.is_some() {
+                st.set_toast("Stop the runner before changing installed mods.");
+                redraw(hwnd);
+                return;
+            }
+            if let Some(m) = st.mods.get(idx) {
+                let m = crate::viper::ModEntry { path: m.path.clone(), enabled: m.enabled, name: m.name.clone() };
                 let name = m.name.clone();
                 if !m.enabled {
                     let report = crate::gateshield::scan_mod_file(&m.path);
@@ -2492,15 +2534,32 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
                         return;
                     }
                 }
-                match crate::viper::toggle_mod(m) {
+                match crate::viper::toggle_mod(&m) {
                     Ok(_) => st.set_toast(format!("Toggled mod: {name}")),
                     Err(e) => st.set_toast(e),
                 }
-                st.mods = game_mods(&st.settings.game_dir);
-                st.mod_shields = scan_mod_shields(&st.mods);
-                st.mod_count = st.mods.len();
+                st.refresh_mod_inventory();
                 redraw(hwnd);
             }
+        }
+        Target::CycleProMenuKey => {
+            if st.pending_launch.is_some() || st.session.is_some() {
+                st.set_toast("Stop the game before changing the menu key.");
+            } else if let Some(game_dir) = st.settings.viper_game_dir() {
+                let dir = crate::viper::mods_dir(game_dir);
+                if !dir.join("gm_pro_menu.dll").is_file() && !dir.join("gm_pro_menu.dll.disabled").is_file() {
+                    st.set_toast("Install Game Master Pro Menu to change its key.");
+                } else {
+                    match crate::first_party::cycle_pro_menu_key(&dir) {
+                        Ok(key) => {
+                            st.refresh_mod_inventory();
+                            st.set_toast(format!("Menu key set to {key}. It takes effect on the next launch."));
+                        }
+                        Err(error) => st.set_toast(error),
+                    }
+                }
+            }
+            redraw(hwnd);
         }
         Target::ModsSubTab(sub) => {
             st.mods_sub = sub.min(1);
@@ -2508,9 +2567,7 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             redraw(hwnd);
         }
         Target::GateShieldRescan => {
-            st.mods = game_mods(&st.settings.game_dir);
-            st.mod_shields = scan_mod_shields(&st.mods);
-            st.mod_count = st.mods.len();
+            st.refresh_mod_inventory();
             let bad = st.mod_shields.iter().filter(|s| matches!(s.verdict, crate::gateshield::ShieldVerdict::BlockedSecurity | crate::gateshield::ShieldVerdict::BrokenAbi)).count();
             st.set_toast(if bad == 0 {
                 format!("GateShield: all {} mod(s) passed", st.mods.len())
@@ -2520,15 +2577,18 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             redraw(hwnd);
         }
         Target::GateShieldRemoveMod(idx) => {
+            if st.pending_launch.is_some() || st.session.is_some() {
+                st.set_toast("Stop the runner before changing installed mods.");
+                redraw(hwnd);
+                return;
+            }
             if let Some(m) = st.mods.get(idx) {
                 let name = m.name.clone();
                 match crate::gateshield::quarantine_mod(&m.path) {
                     Ok(_) => st.set_toast(format!(r"Quarantined {name} -> mods\_quarantine")),
                     Err(e) => st.set_toast(e),
                 }
-                st.mods = game_mods(&st.settings.game_dir);
-                st.mod_shields = scan_mod_shields(&st.mods);
-                st.mod_count = st.mods.len();
+                st.refresh_mod_inventory();
                 redraw(hwnd);
             }
         }
@@ -2545,8 +2605,14 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             redraw(hwnd);
         }
         Target::SuiteToggle(idx) => {
+            if st.pending_launch.is_some() || st.session.is_some() {
+                st.set_toast("Stop the runner before changing installed mods.");
+                redraw(hwnd);
+                return;
+            }
             if let Some(module) = st.suite_mods.get(idx).copied() {
-                let mods_dir = crate::viper::mods_dir(Path::new(&st.settings.game_dir));
+                let Some(game_dir) = st.settings.viper_game_dir() else { return };
+                let mods_dir = crate::viper::mods_dir(game_dir);
                 let Some((enabled, report)) = crate::first_party::module_report(&mods_dir, &module) else {
                     st.set_toast(format!("{}: module file is not in the local mods folder", module.name));
                     st.suite_status = "First-party files only - nothing is downloaded".into();
@@ -2560,10 +2626,7 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
                                 let action = if enabled { "disabled" } else { "enabled" };
                                 st.set_toast(format!("{} {}", module.name, action));
                                 st.suite_status = format!("{} {}", module.name, action);
-                                st.mods = game_mods(&st.settings.game_dir);
-                                st.mod_shields = scan_mod_shields(&st.mods);
-                                st.mod_count = st.mods.len();
-                                st.repatch_needed = true;
+                                st.refresh_mod_inventory();
                             }
                             Err(e) => {
                                 st.set_toast(e.clone());
@@ -2589,10 +2652,10 @@ unsafe fn on_timer(hwnd: HWND) {
     if st.modal_open {
         return;
     }
-    let mut changed = false;
+    let mut changed = poll_pending_launch(hwnd, st);
     let game_running = st.session.as_ref().is_some_and(|s| s.kind == launcher::ProcessKind::Game);
 
-    if !game_running {
+    if !game_running && st.pending_launch.is_none() {
         // 1-Click Update Check: non-blocking, suspended while game runs.
         if let Some(ref urx) = st.update_rx {
             if let Ok(us) = urx.try_recv() {
@@ -2773,6 +2836,12 @@ unsafe fn on_timer(hwnd: HWND) {
                 if win_visible {
                     if sess.window_seen_at.is_none() {
                         sess.window_seen_at = Some(Instant::now());
+                        st.status_text = "RUNNING".into();
+                        st.status_kind = StatusKind::Running;
+                        if st.settings.zero_overhead {
+                            ShowWindow(hwnd, SW_MINIMIZE);
+                        }
+                        changed = true;
                     }
                     sess.window_closed_at = None;
                     if !sess.window_branded {
@@ -3080,12 +3149,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
 
             let init_ram = sys.mem_load_pct.min(100);
             let init_commit = commit_pct(&sys);
-            let mods = game_mods(&settings.game_dir);
+            let mods = game_mods(&settings);
             let mut st = Box::new(AppState {
                 settings,
                 sys,
                 audit,
                 session: None,
+                pending_launch: None,
                 view: 0,
                 diag_sub: 0,
                 settings_sub: 0,
@@ -3169,14 +3239,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 viper_install_rx: None,
                 viper_status: String::new(),
                 viper_update_ready: false,
-                mods_sub: 0,
+                mods_sub: 1,
                 mod_shields: Vec::new(),
+                pro_menu_key: String::new(),
                 suite_mods: crate::first_party::catalog(),
                 suite_status: String::new(),
                 market_scroll: 0,
                 repatch_needed: false,
             });
-            st.mod_shields = scan_mod_shields(&st.mods);
+            st.refresh_mod_inventory();
             let rp = st.settings.resolved_runner();
             let _ = crate::runners::sync_from_victory_settings(&mut st.settings, &rp);
             if st.settings.active_preset.eq_ignore_ascii_case("custom") {
@@ -3243,6 +3314,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 sys: &st.sys,
                 audit: &st.audit,
                 session: st.session.as_ref(),
+                pending_launch: st.pending_launch.is_some(),
                 view: st.view,
                 hover: st.hover,
                 status_text: &st.status_text,
@@ -3298,6 +3370,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 viper_update_ready: st.viper_update_ready,
                 mods_sub: st.mods_sub,
                 mod_shields: &st.mod_shields,
+                pro_menu_key: &st.pro_menu_key,
                 suite_mods: &st.suite_mods,
                 suite_status: &st.suite_status,
                 market_scroll: st.market_scroll,
@@ -3460,6 +3533,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
         }
         WM_CLOSE => {
             let st = state(hwnd);
+            if st.pending_launch.is_some() {
+                st.set_toast("Wait for the runner to finish starting before closing.");
+                redraw(hwnd);
+                return 0;
+            }
             if st.session.is_some() {
                 let ans = show_msg(
                     hwnd,
@@ -3658,6 +3736,29 @@ mod tests {
     use crate::config::Settings;
 
     #[test]
+    fn mod_inventory_uses_the_selected_executable_folder() {
+        let root = std::env::temp_dir().join(format!("gm_mod_inventory_{}", std::process::id()));
+        let game = root.join("game");
+        let other = root.join("data");
+        let mods = game.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::create_dir_all(other.join("mods")).unwrap();
+        let executable = game.join("title.exe");
+        let module = mods.join("gm_pro_menu.dll");
+        std::fs::write(&executable, b"fixture").unwrap();
+        std::fs::write(&module, b"fixture").unwrap();
+        std::fs::write(other.join("mods").join("unrelated.dll"), b"fixture").unwrap();
+
+        let mut settings = Settings::default();
+        settings.exe = executable.to_string_lossy().into_owned();
+        settings.game_dir = other.to_string_lossy().into_owned();
+        let installed = super::game_mods(&settings);
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].path, module);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn launch_creates_exactly_one_backup() {
         let mut s = Settings::default();
         // Default: regular saves-* snapshot, not the mod snapshot.
@@ -3726,7 +3827,11 @@ unsafe fn dump_ui_tabs(out_dir: &std::path::Path) {
     let old = SelectObject(mem, bmp);
     let logo = LogoSurface::load(mem, &Settings::app_dir().join("logo.bmp"));
     let portwatch = PortWatchSnapshot::default();
-    let mods = saves::list_mods(8);
+    let mods = game_mods(&settings);
+    let mod_shields = scan_mod_shields(&mods);
+    let pro_menu_key = settings.viper_game_dir().map(crate::viper::mods_dir)
+        .map(|dir| crate::first_party::pro_menu_key(&dir)).unwrap_or_else(|| "Tab".into());
+    let suite_mods = crate::first_party::catalog();
     let slow_shaders = Vec::new();
     let ram_history = vec![sys.mem_load_pct.min(100); 2];
     let commit_history = vec![commit_pct(&sys); 2];
@@ -3742,6 +3847,7 @@ unsafe fn dump_ui_tabs(out_dir: &std::path::Path) {
             sys: &sys,
             audit: &audit,
             session: None,
+            pending_launch: false,
             view,
             hover: Target::None,
             status_text: &status_text,
@@ -3795,12 +3901,13 @@ unsafe fn dump_ui_tabs(out_dir: &std::path::Path) {
             viper_panel: false,
             viper_status: "",
             viper_update_ready: false,
-            mods_sub: 0,
-            mod_shields: &[],
-            suite_mods: &[],
+            mods_sub: 1,
+            mod_shields: &mod_shields,
+            pro_menu_key: &pro_menu_key,
+            suite_mods: &suite_mods,
             suite_status: "",
             market_scroll: 0,
-            repatch_needed: false,
+            repatch_needed: !crate::viper::patch_is_current(Path::new(&settings.exe)),
             diag_sub: 0,
             settings_sub: 0,
             update_available: false,
