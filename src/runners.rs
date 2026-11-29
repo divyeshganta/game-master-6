@@ -911,6 +911,16 @@ pub fn sync_to_victory_settings(s: &Settings, runner_path: &Path) -> Result<(), 
         }
     }
 
+    // Modded launch (`<game>.viper`): native 1440p is only known for the
+    // unpatched retail exe. Keep the F1 menu file in 1080p class so the runner
+    // never rejects the patched build; all DLSS/FG/pacer/speed settings remain.
+    if s.viper_mods {
+        set_kv("VICTORY_NATIVE_1440P", "0".into());
+        set_kv("VICTORY_MENU_RES", "1080".into());
+        set_kv("VICTORY_OUTPUT", "1920x1080".into());
+        set_kv("VICTORY_MENU_CONSOLE", "series-s".into());
+    }
+
     let mut out = String::new();
     for (k, v) in pairs {
         out.push_str(&format!("{k}={v}\n"));

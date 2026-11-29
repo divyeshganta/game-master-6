@@ -2,7 +2,7 @@
 
 <img src="assets/banner.png" alt="Game Master 6 Banner" width="100%" />
 
-# Game Master 6 — v1.9.1
+# Game Master 6 — v1.9.2
 
 **Native Windows launcher and NVIDIA RTX auto-tuner for Xbox Series compatibility runners.**
 
@@ -10,7 +10,7 @@
 [![GPU](https://img.shields.io/badge/GPU-NVIDIA%20RTX-76b900?style=for-the-badge)](https://www.nvidia.com/)
 [![Built with](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Win32%20GDI-ff2e93?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-GPL--3.0-22c55e?style=for-the-badge)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.9.1-f59e0b?style=for-the-badge)](https://github.com/<owner>/game-master-6/releases)
+[![Release](https://img.shields.io/badge/Release-v1.9.2-f59e0b?style=for-the-badge)](https://github.com/<owner>/game-master-6/releases)
 
 </div>
 
@@ -19,6 +19,8 @@
 ![Game Master 6 MODS tab](docs/screenshots/mods.png)
 
 Game Master 6 is a small, native Rust + Win32 GDI Windows launcher for Xbox Series compatibility runners. It detects your GPU, applies a safe NVIDIA RTX preset, prepares the shader cache, launches the game, and bridges an optional mod suite — all without touching your original game files. Release builds are self-contained and **contain no game files or third-party binaries**. Licensed under **GPL-3.0**.
+
+> **v1.9.2:** The crash analyzer no longer mistakes the launcher's own `AVX2=true` hardware header for a missing-AVX2 failure; real runner errors are surfaced verbatim, with a clear explanation when native 1440p is requested from a modded executable. Launching with mods on now automatically guards to 1080p class so the runner's executable-integrity check is never tripped, while DLSS Quality, multi-frame generation, the frame pacer, the full speed stack and texture room stay intact. Mods off keeps native 1440p on the unpatched retail executable.
 
 ---
 

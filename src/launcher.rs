@@ -1103,8 +1103,27 @@ fn diagnose_failure(code: Option<i32>, log_path: &Path) -> String {
     if code == Some(-1073741819) || lower.contains("0xc0000005") || lower.contains("access violation") {
         return "Runner exited with an access violation (0xC0000005).\n\nCheck the Logs tab for the exact stack trace, or try switching to Series S mode / running PREPARE first.".into();
     }
-    if lower.contains("avx2") {
+    // Never match our own `host_memory: ... AVX2=true` header: that line is emitted
+    // by Game Master, not by the runner, and proves the CPU HAS AVX2. Only a real
+    // runner-side failure counts.
+    let avx2_failure = tail.iter().any(|line| {
+        let lo = line.to_ascii_lowercase();
+        if lo.contains("host_memory") || lo.contains("avx2=true") {
+            return false;
+        }
+        lo.contains("missing avx2")
+            || lo.contains("requires avx2")
+            || lo.contains("avx2=false")
+            || lo.contains("avx2 not supported")
+            || lo.contains("no avx2")
+    });
+    if avx2_failure {
         return "Runner reported missing AVX2 CPU support. An AVX2-capable x64 CPU is required.".into();
+    }
+    if lower.contains("not the unchanged retail executable")
+        || lower.contains("1440p output is only known for the retail build")
+    {
+        return "1440p native output requires the unpatched retail exe. Use 1080p class with VIper mods, or turn MODS OFF for 1440p.".into();
     }
     if lower.contains("mesh shader") || lower.contains("shader model") || lower.contains("d3d12") {
         return "Direct3D 12 / Shader Model 6.6 / Mesh Shader initialization failed. Update your GPU drivers and verify D3D12 support.".into();
@@ -1242,11 +1261,21 @@ pub fn resolve_victory_launch_env(
         set("VICTORY_STAGING_IDLE_MS", "2000".into());
         set("VICTORY_WINDOW_IDLE_MS", "2000".into());
 
-        // ALWAYS 1440p on <=16 GB GPUs (never 4K 3840x2160)
-        let native_1440 = (s.console_model.eq_ignore_ascii_case("series-x") && (sys.vram_gb <= 16.5))
-            || s.display_mode.trim() == "2560x1440";
+        // 1440p is only known for the UNPATCHED retail exe. With VIper mods on we
+        // launch `<game>.viper`, so guard down to 1080p class while keeping the
+        // full verified speed stack, DLSS Quality + MFG and the frame pacer intact.
+        let mods_on = s.viper_mods;
+        let native_1440 = !mods_on
+            && ((s.console_model.eq_ignore_ascii_case("series-x") && (sys.vram_gb <= 16.5))
+                || s.display_mode.trim() == "2560x1440");
         set("VICTORY_NATIVE_1440P", if native_1440 { "1" } else { "0" }.into());
-        set("VICTORY_MENU_RES", if native_1440 { "1440" } else if s.display_mode.trim() == "1920x1080" { "1080" } else { "1440" }.into());
+        set("VICTORY_MENU_RES", if native_1440 { "1440" } else if s.display_mode.trim() == "1920x1080" || mods_on { "1080" } else { "1440" }.into());
+        if native_1440 {
+            set("VICTORY_OUTPUT", "2560x1440".into());
+        } else if mods_on {
+            set("VICTORY_OUTPUT", "1920x1080".into());
+            set("VICTORY_MENU_CONSOLE", "series-s".into());
+        }
 
         // Uncapped FPS by default (1000 = NONE in F1 menu; never 20 FPS / 50000 us)
         set("VICTORY_MENU_FPS", frame_pacer_env(s.frame_pacer).0.to_string());
@@ -1310,6 +1339,14 @@ pub fn resolve_victory_launch_env(
         }
 
         // ===== ZERO-REGRESSION LOCK: re-apply invariants AFTER runner/victory-settings overrides =====
+        // 0. Modded launch: the F1-saved file may still ask for 1440p; force 1080p class.
+        //    DLSS/FG, frame pacer, texture room and every speed-stack flag stay untouched.
+        if mods_on {
+            set("VICTORY_NATIVE_1440P", "0".into());
+            set("VICTORY_MENU_RES", "1080".into());
+            set("VICTORY_OUTPUT", "1920x1080".into());
+            set("VICTORY_MENU_CONSOLE", "series-s".into());
+        }
         // 1. Fullscreen borderless
         set("VICTORY_FULLSCREEN", if s.borderless { "1".into() } else { "0".into() });
         set("VICTORY_BORDERLESS", if s.borderless { "1".into() } else { "0".into() });
@@ -1387,6 +1424,69 @@ pub fn resolve_victory_launch_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn avx2_true_header_is_not_a_missing_avx2_crash() {
+        let dir = std::env::temp_dir().join(format!("gm_avx2_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("session.log");
+        std::fs::write(
+            &path,
+            "host_memory      : 21.1/31.4 GB RAM avail, 39.0/55.4 GB Commit avail, AVX2=true\n\
+             Error: D:\\Games\\title\\game.viper is not the unchanged retail executable of version 1.0.2.1\n\
+             1440p output is only known for the retail build b99f876b\n",
+        )
+        .unwrap();
+        let msg = diagnose_failure(Some(1), &path);
+        assert!(!msg.contains("missing AVX2"), "our own AVX2=true header must not be diagnosed as missing AVX2: {msg}");
+        assert!(msg.contains("1440p native output requires the unpatched retail exe"), "expected retail-build message: {msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn viper_mods_launch_guards_native_1440p_but_keeps_dlss_fg_pacer_and_speed_stack() {
+        let tmp = std::env::temp_dir().join(format!("gm_1440_guard_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exe = tmp.join("victory.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        std::fs::write(tmp.join("sl.interposer.dll"), b"DLL").unwrap();
+        // F1-saved file still asks for 1440p; the launch guard must win.
+        std::fs::write(
+            tmp.join("victory-settings.txt"),
+            "VICTORY_NATIVE_1440P=1\nVICTORY_OUTPUT=2560x1440\nVICTORY_MENU_RES=1440\nVICTORY_DLSS=1\nVICTORY_DLSS_MODE=quality\nVICTORY_FRAMEGEN=1\nVICTORY_FRAMEGEN_X=3\nVICTORY_FRAME_INTERVAL_US=41667\n",
+        )
+        .unwrap();
+
+        let mut s = Settings::default();
+        s.viper_mods = true;
+        s.console_model = "series-x".into();
+        s.display_mode = "2560x1440".into();
+        s.dlss_mode = "quality".into();
+        s.framegen_x = 3;
+        s.frame_pacer = 24;
+        s.texture_room_percent = "85".into();
+        let mut sys = SystemInfo::default();
+        sys.vram_gb = 12.0;
+        let env = resolve_victory_launch_env(&s, &exe, crate::runners::RunnerKind::Victory, &sys);
+        let get = |k: &str| env.iter().rev().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
+
+        assert_eq!(get("VICTORY_NATIVE_1440P"), Some("0"), "MODS ON must never request native 1440p");
+        assert_eq!(get("VICTORY_MENU_RES"), Some("1080"));
+        assert_eq!(get("VICTORY_OUTPUT"), Some("1920x1080"));
+        assert_eq!(get("VICTORY_MENU_CONSOLE"), Some("series-s"));
+        // Untouched invariants.
+        assert_eq!(get("VICTORY_DLSS"), Some("1"));
+        assert_eq!(get("VICTORY_DLSS_MODE"), Some("quality"));
+        assert_eq!(get("VICTORY_FRAMEGEN_X"), Some("3"));
+        assert_eq!(get("VICTORY_MENU_FPS"), Some("24"));
+        assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("41667"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("85"));
+        assert_eq!(get("VICTORY_ASYNC_SUBMIT"), Some("1"));
+        assert_eq!(get("VICTORY_THIN"), Some("0"));
+        assert_eq!(get("VICTORY_CARD_BUFFERS_MIN_KB"), Some("64"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn streamline_and_shared_save_vault_auto_wired_and_f1_settings_preserved() {

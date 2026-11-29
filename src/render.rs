@@ -834,7 +834,7 @@ pub unsafe fn paint(hdc: HDC, w: c_int, h: c_int, ctx: &RenderContext) -> Vec<(R
     );
     draw_text(
         hdc,
-        "v1.9.1",
+        "v1.9.2",
         RECT::new(20, h - 40, 104, h - 20),
         ctx.fonts.small_bold,
         COL_DIM,
@@ -872,7 +872,7 @@ pub unsafe fn paint(hdc: HDC, w: c_int, h: c_int, ctx: &RenderContext) -> Vec<(R
     } else {
         "CACHE NOT PREPARED".into()
     };
-    let header_sub = format!("v1.9.1 · {phase_txt}");
+    let header_sub = format!("v1.9.2 · {phase_txt}");
     draw_text(
         hdc,
         &header_sub,
@@ -1292,7 +1292,7 @@ unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
         ctx.settings.active_runner_kind().badge()
     };
     let gpu_eyebrow = if ctx.sys.gpu_name.is_empty() {
-        format!("DETECTING GPU  ·  {}  ·  v1.9.1", active_tag)
+        format!("DETECTING GPU  ·  {}  ·  v1.9.2", active_tag)
     } else if ctx.sys.vram_gb > 0.5 {
         format!(
             "{}  ·  {:.0} GB VRAM  ·  {}",
@@ -1684,7 +1684,7 @@ unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
             draw_text(hdc, &title, RECT::new(cr.left + 16, cr.top + 10, cr.right - 340, cr.top + 30), ctx.fonts.small_bold, COL_CORAL, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             draw_text(hdc, diag, RECT::new(cr.left + 16, cr.top + 34, cr.right - 340, cr.bottom - 10), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_WORDBREAK);
 
-            // Compact × dismiss control (v1.9.1).
+            // Compact × dismiss control (v1.9.2).
             let dis_r = RECT::new(cr.right - 46, cr.top + 12, cr.right - 12, cr.top + 42);
             let zip_r = RECT::new(dis_r.left - 108, cr.top + 16, dis_r.left - 6, cr.top + 52);
             let log_r = RECT::new(zip_r.left - 96, cr.top + 16, zip_r.left - 6, cr.top + 52);
@@ -1913,7 +1913,7 @@ unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         ry += 20;
-        // v1.9.1: one-line bottleneck verdict from the newest session log.
+        // v1.9.2: one-line bottleneck verdict from the newest session log.
         let verdict = crate::telemetry::session_bottleneck_verdict();
         let verdict_col = if verdict.starts_with("Healthy") { COL_EMERALD } else { COL_AMBER };
         draw_text(
@@ -2822,7 +2822,7 @@ unsafe fn draw_tuning(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RE
         let c2_gap = 12;
         let c2_w = (inner_w - c2_gap) / 2;
         let last_h = 68;
-        // v1.9.1: NVIDIA-only path — the host upscaler DLL folder row has been removed.
+        // v1.9.2: NVIDIA-only path — the host upscaler DLL folder row has been removed.
         let sl_card = RECT::new(left_x, y, left_x + inner_w, y + last_h);
         rounded_rect(hdc, sl_card, COL_PANEL_ALT, COL_BORDER, 11);
         draw_text(hdc, "SHADER LOOP LIMIT (VICTORY_SHADER_LOOP_LIMIT)", RECT::new(sl_card.left + 12, sl_card.top + 6, sl_card.right - 12, sl_card.top + 24), ctx.fonts.small_bold, COL_PINK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
