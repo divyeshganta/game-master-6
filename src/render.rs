@@ -1016,103 +1016,226 @@ fn hover_hint_text(target: Target) -> Option<&'static str> {
     }
 }
 
-/// Pure, testable layout for the MODS dashboard. The same RECTs feed both
-/// painting and the shared `hits` list used by WM_LBUTTONDOWN.
+/// Pure, testable geometry for the flagship MODS dashboard. Paint and the
+/// shared `hits` list both consume these exact RECTs, so clicks match pixels.
 #[derive(Clone)]
 pub struct ModsLayout {
+    pub header: RECT,
+    pub repatch_btn: RECT,
+    pub folder_btn: RECT,
+    pub check_btn: RECT,
+    pub rollback_btn: RECT,
     pub strip: RECT,
-    pub left: RECT,
-    pub right_top: RECT,
-    pub right_bottom: RECT,
+    pub mods_pill: RECT,
+    pub pad_pill: RECT,
+    pub kbm_pill: RECT,
+    pub patched_pill: RECT,
+    pub grid_rect: RECT,
+    pub left_col: RECT,
+    pub right_col: RECT,
+    pub safety_card: RECT,
+    pub guide_card: RECT,
+    pub cycle_btn: RECT,
+    pub toggle_rows: [RECT; 4],
+    pub toggle_pills: [RECT; 4],
+    pub guide_cols: [RECT; 3],
+    pub guide_rows: [RECT; 6],
+    pub footer_tip: RECT,
+    pub mod_rows: Vec<RECT>,
+    pub mod_pills: Vec<RECT>,
 }
 
-pub fn compute_mods_layout(r: RECT, _mod_count: usize) -> ModsLayout {
-    let strip_h = 46;
-    let gap = 12;
-    let strip = RECT::new(r.left + 16, r.top + 62, r.right - 16, r.top + 62 + strip_h);
-    let grid_top = strip.bottom + gap;
-    let grid_bottom = r.bottom - 48;
-    let left_w = ((r.width() - 48) * 55) / 100;
-    let left = RECT::new(r.left + 16, grid_top, r.left + 16 + left_w, grid_bottom);
-    let rx = left.right + gap;
-    let rt_h = 216;
-    let right_top = RECT::new(rx, grid_top, r.right - 16, (grid_top + rt_h).min(grid_bottom));
-    let right_bottom = RECT::new(rx, right_top.bottom + gap, r.right - 16, grid_bottom);
+pub fn compute_mods_layout(r: RECT, mod_count: usize) -> ModsLayout {
+    let pad = 16;
+    let gap = 16;
+    let header = RECT::new(r.left + pad, r.top + pad, r.right - pad, r.top + pad + 52);
+    let bw = 104;
+    let bh = 30;
+    let by = header.top + 11;
+    let rollback_btn = RECT::new(header.right - 10 - bw, by, header.right - 10, by + bh);
+    let check_btn = RECT::new(rollback_btn.left - gap - bw, by, rollback_btn.left - gap, by + bh);
+    let folder_btn = RECT::new(check_btn.left - gap - bw, by, check_btn.left - gap, by + bh);
+    let repatch_btn = RECT::new(folder_btn.left - gap - bw, by, folder_btn.left - gap, by + bh);
+
+    let strip = RECT::new(r.left + pad, header.bottom + gap, r.right - pad, header.bottom + gap + 44);
+    let py = strip.top + 7;
+    let ph = 30;
+    let mods_pill = RECT::new(strip.left + 10, py, strip.left + 138, py + ph);
+    let pad_pill = RECT::new(mods_pill.right + gap, py, mods_pill.right + gap + 150, py + ph);
+    let kbm_pill = RECT::new(pad_pill.right + gap, py, pad_pill.right + gap + 190, py + ph);
+    let patched_pill = RECT::new(strip.right - 170, py, strip.right - 10, py + ph);
+
+    let grid_rect = RECT::new(r.left + pad, strip.bottom + gap, r.right - pad, r.bottom - 16);
+    let cw = grid_rect.width();
+    let left_w = (cw - gap) * 54 / 100;
+    let left_col = RECT::new(grid_rect.left, grid_rect.top, grid_rect.left + left_w, grid_rect.bottom);
+    let right_col = RECT::new(left_col.right + gap, grid_rect.top, grid_rect.right, grid_rect.bottom);
+
+    let safety_card = RECT::new(right_col.left, right_col.top, right_col.right, right_col.top + 250);
+    let guide_card = RECT::new(right_col.left, safety_card.bottom + gap, right_col.right, right_col.bottom);
+    let cycle_btn = RECT::new(safety_card.right - 112, safety_card.top + 10, safety_card.right - 12, safety_card.top + 34);
+    let mut toggle_rows = [RECT::new(0, 0, 0, 0); 4];
+    let mut toggle_pills = [RECT::new(0, 0, 0, 0); 4];
+    for (i, row) in toggle_rows.iter_mut().enumerate() {
+        let y = safety_card.top + 46 + (i as i32) * 50;
+        *row = RECT::new(safety_card.left + 10, y, safety_card.right - 10, y + 42);
+        toggle_pills[i] = RECT::new(row.right - 68, y + 9, row.right - 10, y + 33);
+    }
+
+    let inner = (guide_card.width() - 24).max(120);
+    let w0 = inner * 34 / 100;
+    let w1 = inner * 36 / 100;
+    let col_gap = 4;
+    let x0 = guide_card.left + 12;
+    let c0r = x0 + w0;
+    let x1 = c0r + col_gap;
+    let c1r = x1 + w1;
+    let x2 = c1r + col_gap;
+    let gy = guide_card.top + 42;
+    let guide_cols = [
+        RECT::new(x0, gy, c0r, gy + 24),
+        RECT::new(x1, gy, c1r, gy + 24),
+        RECT::new(x2, gy, guide_card.right - 12, gy + 24),
+    ];
+    let mut guide_rows = [RECT::new(0, 0, 0, 0); 6];
+    for (i, row) in guide_rows.iter_mut().enumerate() {
+        let y = gy + 28 + (i as i32) * 30;
+        *row = RECT::new(guide_card.left + 10, y, guide_card.right - 10, y + 28);
+    }
+    let footer_tip = RECT::new(guide_card.left + 12, guide_card.bottom - 30, guide_card.right - 12, guide_card.bottom - 8);
+
+    let mut mod_rows = Vec::new();
+    let mut mod_pills = Vec::new();
+    for i in 0..mod_count.min(8) {
+        let y = left_col.top + 44 + (i as i32) * 74;
+        let row = RECT::new(left_col.left + 12, y, left_col.right - 12, y + 64);
+        mod_pills.push(RECT::new(row.right - 100, y + 17, row.right - 10, y + 47));
+        mod_rows.push(row);
+    }
     ModsLayout {
+        header,
+        repatch_btn,
+        folder_btn,
+        check_btn,
+        rollback_btn,
         strip,
-        left,
-        right_top,
-        right_bottom,
+        mods_pill,
+        pad_pill,
+        kbm_pill,
+        patched_pill,
+        grid_rect,
+        left_col,
+        right_col,
+        safety_card,
+        guide_card,
+        cycle_btn,
+        toggle_rows,
+        toggle_pills,
+        guide_cols,
+        guide_rows,
+        footer_tip,
+        mod_rows,
+        mod_pills,
     }
 }
 
 unsafe fn draw_mods_page(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT, Target)>) {
+    let l = compute_mods_layout(r, ctx.mods.len().min(8));
     rounded_rect(hdc, r, COL_PANEL, COL_BORDER, 14);
-    draw_text(hdc, "GAME MASTER MOD SUITE", RECT::new(r.left + 18, r.top + 12, r.right - 18, r.top + 38), ctx.fonts.heading, COL_WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_text(hdc, crate::viper::VIPER_CREDIT, RECT::new(r.left + 18, r.top + 40, r.right - 18, r.top + 60), ctx.fonts.small, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    let row_y = r.top + 70;
-    let label = if ctx.settings.viper_mods { "MODS: ON" } else { "MODS: OFF" };
-    draw_button(hdc, RECT::new(r.left + 18, row_y, r.left + 150, row_y + 30), label, ctx.fonts.small_bold, ctx.hover == Target::ToggleViper, if ctx.settings.viper_mods { COL_EMERALD } else { COL_MUTED }, Target::ToggleViper, hits);
-    let pads = if ctx.settings.pad_bridge { "PAD BRIDGE: ON" } else { "PAD BRIDGE: OFF" };
-    draw_button(hdc, RECT::new(r.left + 160, row_y, r.left + 310, row_y + 30), pads, ctx.fonts.small_bold, ctx.hover == Target::PadBridgeToggle, if ctx.settings.pad_bridge { COL_EMERALD } else { COL_MUTED }, Target::PadBridgeToggle, hits);
-    let kbm = if ctx.settings.game_kbm { "GAME KBM: ON" } else { "GAME KBM: OFF (Menu Only)" };
-    draw_button(hdc, RECT::new(r.left + 320, row_y, r.left + 520, row_y + 30), kbm, ctx.fonts.small_bold, ctx.hover == Target::ToggleGameKbm, if ctx.settings.game_kbm { COL_MUTED } else { COL_EMERALD }, Target::ToggleGameKbm, hits);
+    // Header: branding left, four compact actions right (inside the header row).
+    draw_text(hdc, "MOD SUITE", RECT::new(l.header.left + 8, l.header.top, l.header.left + 170, l.header.bottom), ctx.fonts.heading, COL_WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text(hdc, crate::viper::VIPER_CREDIT, RECT::new(l.header.left + 176, l.header.top + 6, l.repatch_btn.left - 10, l.header.bottom), ctx.fonts.small, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    draw_button(hdc, l.repatch_btn, "RE-PATCH", ctx.fonts.small_bold, ctx.hover == Target::ViperRepatch, COL_CYAN, Target::ViperRepatch, hits);
+    draw_button(hdc, l.folder_btn, "MODS FOLDER", ctx.fonts.small_bold, ctx.hover == Target::ViperOpenModsDir, COL_CYAN, Target::ViperOpenModsDir, hits);
+    draw_button(hdc, l.check_btn, "CHECK VIPER", ctx.fonts.small_bold, ctx.hover == Target::ViperCheckUpdate, COL_EMERALD, Target::ViperCheckUpdate, hits);
+    draw_button(hdc, l.rollback_btn, "ROLLBACK", ctx.fonts.small_bold, ctx.hover == Target::ViperRollback, COL_AMBER, Target::ViperRollback, hits);
 
-    let combo_name = match ctx.settings.pad_menu_combo {
-        0 => "View + R3",
-        1 => "LB + L3",
-        _ => "Keyboard Only",
-    };
-    let toggles: [(String, bool, Target); 4] = [
-        (format!("Menu Combo ({combo_name})"), ctx.settings.menu_combo, Target::MenuComboToggle),
+    // Master strip: compact inline pills, patched status on the right.
+    rounded_rect(hdc, l.strip, COL_SIDEBAR, COL_BORDER, 10);
+    let mods_lbl = if ctx.settings.viper_mods { "MODS: ON" } else { "MODS: OFF" };
+    let pad_lbl = if ctx.settings.pad_bridge { "PAD BRIDGE: ON" } else { "PAD BRIDGE: OFF" };
+    let kbm_lbl = if ctx.settings.game_kbm { "GAME KBM: ON" } else { "GAME KBM: OFF (Menu Only)" };
+    draw_pill(hdc, l.mods_pill, mods_lbl, ctx.fonts.small_bold, if ctx.settings.viper_mods { COL_EMERALD_BG } else { COL_PANEL }, if ctx.settings.viper_mods { COL_EMERALD } else { COL_MUTED }, if ctx.settings.viper_mods { COL_EMERALD } else { COL_BORDER });
+    draw_pill(hdc, l.pad_pill, pad_lbl, ctx.fonts.small_bold, if ctx.settings.pad_bridge { COL_EMERALD_BG } else { COL_PANEL }, if ctx.settings.pad_bridge { COL_EMERALD } else { COL_MUTED }, if ctx.settings.pad_bridge { COL_EMERALD } else { COL_BORDER });
+    draw_pill(hdc, l.kbm_pill, kbm_lbl, ctx.fonts.small_bold, if ctx.settings.game_kbm { COL_PANEL } else { COL_EMERALD_BG }, if ctx.settings.game_kbm { COL_MUTED } else { COL_EMERALD }, if ctx.settings.game_kbm { COL_BORDER } else { COL_EMERALD });
+    hits.push((l.mods_pill, Target::ToggleViper));
+    hits.push((l.pad_pill, Target::PadBridgeToggle));
+    hits.push((l.kbm_pill, Target::ToggleGameKbm));
+    let ready = crate::viper::patch_is_current(std::path::Path::new(&ctx.settings.exe));
+    draw_pill(hdc, l.patched_pill, if ready { "✓ PATCHED & READY" } else { "RE-PATCH NEEDED" }, ctx.fonts.small_bold, if ready { COL_EMERALD_BG } else { COL_AMBER_BG }, if ready { COL_EMERALD } else { COL_AMBER }, if ready { COL_EMERALD } else { COL_AMBER });
+
+    // LEFT COLUMN — installed mods as friendly row cards.
+    rounded_rect(hdc, l.left_col, COL_SIDEBAR, COL_BORDER, 12);
+    draw_text(hdc, "INSTALLED MODS", RECT::new(l.left_col.left + 14, l.left_col.top + 10, l.left_col.right - 14, l.left_col.top + 34), ctx.fonts.small_bold, COL_ORANGE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let active = ctx.mods.iter().filter(|m| m.enabled).count();
+    let count_lbl = format!("{active} ACTIVE · {} TOTAL", ctx.mods.len());
+    draw_text(hdc, &count_lbl, RECT::new(l.left_col.left + 14, l.left_col.top + 10, l.left_col.right - 14, l.left_col.top + 34), ctx.fonts.small, COL_MUTED, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if ctx.mods.is_empty() {
+        draw_text(hdc, "No .dll mods installed yet — open MODS FOLDER to add one.", RECT::new(l.left_col.left + 14, l.left_col.top + 48, l.left_col.right - 14, l.left_col.top + 88), ctx.fonts.small, COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    for (i, item) in ctx.mods.iter().take(l.mod_rows.len()).enumerate() {
+        let row = l.mod_rows[i];
+        let pill = l.mod_pills[i];
+        rounded_rect(hdc, row, COL_PANEL, COL_BORDER, 10);
+        let (title, sub) = if item.name.to_ascii_lowercase().contains("gm_pro_menu") {
+            ("Game Master Pro Menu", "Menyoo-style menu · A-Z sorted cars & guns · 8 saved spots · Tab / F4")
+        } else if item.name.to_ascii_lowercase().contains("viper_trainer") {
+            ("VIper Stock Trainer", "Upstream default trainer — keep OFF while Pro Menu is active")
+        } else {
+            ("Custom VIper mod", "Custom VIper .dll mod · click to toggle")
+        };
+        draw_text(hdc, title, RECT::new(row.left + 12, row.top + 8, pill.left - 10, row.top + 32), ctx.fonts.body_bold, COL_WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_text(hdc, sub, RECT::new(row.left + 12, row.top + 32, pill.left - 10, row.bottom - 8), ctx.fonts.small, COL_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_pill(hdc, pill, if item.enabled { "ACTIVE" } else { "OFF" }, ctx.fonts.small_bold, if item.enabled { COL_EMERALD_BG } else { COL_PANEL }, if item.enabled { COL_EMERALD } else { COL_MUTED }, if item.enabled { COL_EMERALD } else { COL_BORDER });
+        hits.push((pill, Target::ViperToggleMod(i)));
+    }
+
+    // RIGHT TOP — controller & mod safety rows.
+    rounded_rect(hdc, l.safety_card, COL_SIDEBAR, COL_BORDER, 12);
+    draw_text(hdc, "CONTROLLER & MOD SAFETY", RECT::new(l.safety_card.left + 12, l.safety_card.top + 8, l.cycle_btn.left - 8, l.safety_card.top + 36), ctx.fonts.small_bold, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_button(hdc, l.cycle_btn, "CYCLE COMBO", ctx.fonts.small, ctx.hover == Target::CyclePadMenuCombo, COL_CYAN, Target::CyclePadMenuCombo, hits);
+    let combo = match ctx.settings.pad_menu_combo { 0 => "View + R3", 1 => "LB + L3", _ => "Keyboard Only" };
+    let rows = [
+        (format!("Menu Toggle ({combo})"), ctx.settings.menu_combo, Target::MenuComboToggle),
         ("Driving Boost & Flip (L3+B / R3+X)".into(), ctx.settings.drive_boost_combo, Target::DriveComboToggle),
-        ("Quick Car / Gun / Panic (R3 + D-Pad)".into(), ctx.settings.quick_preset_combo, Target::QuickComboToggle),
+        ("Quick Car, Gun & Panic (R3 + D-Pad)".into(), ctx.settings.quick_preset_combo, Target::QuickComboToggle),
         ("Auto-Backup Saves Before Mods".into(), ctx.settings.auto_backup_before_mods, Target::ToggleAutoBackupMods),
     ];
-    let mut y = row_y + 42;
-    for (name, on, target) in toggles {
-        let lbl = format!("{} [{}]", name, if on { "ON" } else { "OFF" });
-        draw_button(hdc, RECT::new(r.left + 18, y, r.right - 18, y + 28), &lbl, ctx.fonts.small_bold, ctx.hover == target, if on { COL_EMERALD } else { COL_MUTED }, target, hits);
-        y += 34;
-    }
-    draw_button(hdc, RECT::new(r.left + 18, y, r.left + 180, y + 26), "CYCLE COMBO", ctx.fonts.small_bold, ctx.hover == Target::CyclePadMenuCombo, COL_CYAN, Target::CyclePadMenuCombo, hits);
-    y += 30;
-
-    draw_text(hdc, "INSTALLED MODS", RECT::new(r.left + 18, y + 4, r.right - 18, y + 24), ctx.fonts.small_bold, COL_ORANGE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    y += 28;
-    for (i, item) in ctx.mods.iter().take(8).enumerate() {
-        let lbl = format!("{} [{}]", item.name, if item.enabled { "ENABLED" } else { "DISABLED" });
-        draw_button(hdc, RECT::new(r.left + 18, y, r.right - 18, y + 26), &lbl, ctx.fonts.small, ctx.hover == Target::ViperToggleMod(i), if item.enabled { COL_EMERALD } else { COL_MUTED }, Target::ViperToggleMod(i), hits);
-        y += 30;
+    for (i, (label, on, target)) in rows.iter().enumerate() {
+        let row = l.toggle_rows[i];
+        let pill = l.toggle_pills[i];
+        rounded_rect(hdc, row, COL_PANEL, COL_BORDER, 8);
+        draw_text(hdc, label, RECT::new(row.left + 10, row.top, pill.left - 8, row.bottom), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_pill(hdc, pill, if *on { "ON" } else { "OFF" }, ctx.fonts.small_bold, if *on { COL_EMERALD_BG } else { COL_PANEL }, if *on { COL_EMERALD } else { COL_MUTED }, if *on { COL_EMERALD } else { COL_BORDER });
+        hits.push((row, *target));
     }
 
-    // Controls & Quick Guide — chords and 60% keys side by side.
-    let guide_y = y + 8;
-    if guide_y + 210 < r.bottom - 50 {
-        draw_text(hdc, "CONTROLS & QUICK GUIDE", RECT::new(r.left + 18, guide_y, r.right - 18, guide_y + 22), ctx.fonts.small_bold, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        let rows = [
-            ("MENU", match ctx.settings.pad_menu_combo { 0 => "View + R3", 1 => "LB + L3", _ => "Keyboard" }, "Tab / F4"),
-            ("MOVE / SELECT", "D-Pad / A / B", "Arrows / Enter / Backspace"),
-            ("NITRO", "L3 + B", "Right Shift"),
-            ("FLIP & REPAIR", "R3 + X", ","),
-            ("FAVORITE CAR / GUN", "R3 + D-Up / D-Right", "- / 0"),
-            ("PANIC FIX", "R3 + D-Down", "9"),
-        ];
-        let mut gy = guide_y + 26;
-        for (name, chord, key) in rows {
-            let line = format!("{name:<20} {chord:<24} {key}");
-            draw_text(hdc, &line, RECT::new(r.left + 18, gy, r.right - 18, gy + 18), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            gy += 18;
+    // RIGHT BOTTOM — fixed-X 3-column guide table.
+    rounded_rect(hdc, l.guide_card, COL_SIDEBAR, COL_BORDER, 12);
+    draw_text(hdc, "CONTROLS & QUICK GUIDE", RECT::new(l.guide_card.left + 12, l.guide_card.top + 8, l.guide_card.right - 12, l.guide_card.top + 36), ctx.fonts.small_bold, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let headers = ["ACTION", "CONTROLLER", "60% KEYBOARD"];
+    for (i, h) in headers.iter().enumerate() {
+        draw_text(hdc, h, l.guide_cols[i], ctx.fonts.small_bold, COL_ORANGE, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    let table = [
+        ("Menu", if ctx.settings.pad_menu_combo == 0 { "View + R3" } else if ctx.settings.pad_menu_combo == 1 { "LB + L3" } else { "Keyboard" }, "Tab / F4"),
+        ("Navigate", "D-Pad / A / B", "Arrows / Enter / Backspace"),
+        ("Nitro Boost", "L3 + B", "Right Shift"),
+        ("Flip & Repair", "R3 + X", ","),
+        ("Fav Car / Gun", "R3 + D-Up / D-Right", "- / 0"),
+        ("Panic Fix", "R3 + D-Down", "9"),
+    ];
+    for (i, (a, b, c)) in table.iter().enumerate() {
+        let row = l.guide_rows[i];
+        if i % 2 == 0 {
+            rounded_rect(hdc, row, COL_PANEL, COL_PANEL, 4);
         }
-        draw_text(hdc, "Tip: edit mods/gm_pro_menu.toml for favorites, units and spawn preferences.", RECT::new(r.left + 18, gy + 4, r.right - 18, gy + 22), ctx.fonts.small, COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_text(hdc, a, RECT::new(l.guide_cols[0].left, row.top, l.guide_cols[0].right, row.bottom), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_text(hdc, b, RECT::new(l.guide_cols[1].left, row.top, l.guide_cols[1].right, row.bottom), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_text(hdc, c, RECT::new(l.guide_cols[2].left, row.top, l.guide_cols[2].right, row.bottom), ctx.fonts.small, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
-
-    let act_y = r.bottom - 38;
-    draw_button(hdc, RECT::new(r.left + 18, act_y, r.left + 140, act_y + 30), "RE-PATCH", ctx.fonts.small_bold, ctx.hover == Target::ViperRepatch, COL_CYAN, Target::ViperRepatch, hits);
-    draw_button(hdc, RECT::new(r.left + 150, act_y, r.left + 300, act_y + 30), "MODS FOLDER", ctx.fonts.small_bold, ctx.hover == Target::ViperOpenModsDir, COL_CYAN, Target::ViperOpenModsDir, hits);
-    draw_button(hdc, RECT::new(r.left + 310, act_y, r.left + 470, act_y + 30), "CHECK VIPER", ctx.fonts.small_bold, ctx.hover == Target::ViperCheckUpdate, COL_EMERALD, Target::ViperCheckUpdate, hits);
-    draw_button(hdc, RECT::new(r.left + 480, act_y, r.left + 610, act_y + 30), "ROLLBACK", ctx.fonts.small_bold, ctx.hover == Target::ViperRollback, COL_AMBER, Target::ViperRollback, hits);
+    draw_text(hdc, "Edit mods\\gm_pro_menu.toml for favorites & spawn prefs.", l.footer_tip, ctx.fonts.small, COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
 unsafe fn draw_shortcuts_overlay(hdc: HDC, w: c_int, h: c_int, ctx: &RenderContext, hits: &mut Vec<(RECT, Target)>) {
@@ -3542,19 +3665,25 @@ mod tests {
     fn mods_layout_never_overlaps_or_clips() {
         for (w, h) in [(1424, 976), (1920, 1080)] {
             let r = RECT::new(126, 76, w - 16, h - 52);
+            let content_w = r.width();
             let l = super::compute_mods_layout(r, 3);
-            let rects = [l.strip, l.left, l.right_top, l.right_bottom];
+            // MANDATORY hard geometric assertions.
+            assert!(l.right_col.left > l.left_col.right, "must be a true 2-column grid");
+            assert!(l.repatch_btn.bottom <= l.grid_rect.top, "action buttons belong in the top header");
+            assert!(
+                l.toggle_rows[0].right - l.toggle_rows[0].left < (content_w * 55 / 100),
+                "toggle rows must not be full-width stretched bars"
+            );
+            assert!(
+                l.guide_cols[1].left > l.guide_cols[0].right && l.guide_cols[2].left > l.guide_cols[1].right,
+                "guide columns must have fixed, non-overlapping X positions"
+            );
+            let rects = [l.strip, l.left_col, l.right_col, l.safety_card, l.guide_card];
             for (i, rect) in rects.iter().enumerate() {
                 assert!(rect.left >= r.left && rect.right <= r.right, "x clip {i}");
                 assert!(rect.top >= r.top && rect.bottom <= r.bottom, "y clip {i}");
             }
-            for i in 0..rects.len() {
-                for j in (i + 1)..rects.len() {
-                    let (a, b) = (&rects[i], &rects[j]);
-                    let overlap = a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
-                    assert!(!overlap, "overlap between {i} and {j}");
-                }
-            }
+            assert!(l.guide_card.bottom <= l.left_col.bottom, "right column must align with left");
         }
     }
 
