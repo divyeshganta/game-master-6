@@ -14,6 +14,8 @@
 
 </div>
 
+> **Final public release.** Version 2.0.0 is the last Game Master 6 release on GitHub. Public development on GitHub has ended. The source and downloads remain available, and future development continues locally.
+
 ![Game Master 6 PLAY tab](docs/screenshots/play.png)
 
 ![Game Master 6 MODS tab](docs/screenshots/mods.png)
@@ -26,9 +28,9 @@ Game Master 6 is a small, native Rust + Win32 GDI Windows launcher for Xbox Seri
 
 ## Quick Start
 
-1. **Download** the latest release ZIP from **Releases** and **extract** it to a clean folder.
-2. **Run `GameMaster6.exe`** — no install and no extra dependencies.
-3. Click **`AUTO`**, then **`PREPARE CACHE`** once, then **`LAUNCH`**.
+1. Download and extract the v2.0.0 Windows ZIP. Open `GameMaster6.exe`.
+2. Select your game executable and set up a compatible runner in **RUNNERS**.
+3. Select a preset, prepare the shader cache, and launch. For mods, set up VIper and use **MOD STUDIO → IMPORT DLL** to add a local Pro Menu module.
 
 ---
 
@@ -58,7 +60,7 @@ RTX 20 / 30 cards use the `VICTORY_MENU_FG_TYPE=auto` fallback; RTX 50 cards sup
 
 ## Mods and keyboard controls
 
-The MODS tab lists locally installed modules and the built-in First-Party Suite catalog. GateShield scans installed modules before enablement and again before launch. Install VIper and any modules separately.
+The MODS tab lists locally installed modules and the built-in First-Party Suite catalog. GateShield scans installed modules before enablement and again before launch. Install VIper separately. **IMPORT DLL** scans a user-supplied Pro Menu DLL and adds it disabled, ready for you to enable.
 
 | Action | Keyboard |
 |---|---|

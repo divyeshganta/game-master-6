@@ -154,6 +154,38 @@ pub fn set_enabled(
     Ok(to)
 }
 
+/// Import the user's local Pro Menu DLL in the disabled state. Scan the exact
+/// bytes that will be installed and never replace an existing module.
+pub fn import_pro_menu(source: &Path, mods_dir: &Path) -> Result<(), String> {
+    use std::io::{Read, Write};
+    const MAX_MODULE_SIZE: u64 = 32 * 1024 * 1024;
+    let module = &FIRST_PARTY_SUITE[0];
+    if !source.file_name().is_some_and(|name| name.eq_ignore_ascii_case(module.file_name)) {
+        return Err(format!("Select a local {} file.", module.file_name));
+    }
+    let file = fs::File::open(source).map_err(|error| format!("Could not open module: {error}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_MODULE_SIZE + 1).read_to_end(&mut bytes)
+        .map_err(|error| format!("Could not read module: {error}"))?;
+    if bytes.len() as u64 > MAX_MODULE_SIZE {
+        return Err("The module exceeds the 32 MiB import limit.".into());
+    }
+    gate_verdict(&crate::gateshield::scan_pe_bytes(&bytes))?;
+    if mods_dir.join(module.file_name).exists() {
+        return Err("Game Master Pro Menu is already installed.".into());
+    }
+    fs::create_dir_all(mods_dir).map_err(|error| format!("Could not create the mods folder: {error}"))?;
+    let destination = mods_dir.join(format!("{}.disabled", module.file_name));
+    let mut target = fs::OpenOptions::new().write(true).create_new(true).open(&destination)
+        .map_err(|error| format!("Could not create the disabled module: {error}"))?;
+    if let Err(error) = target.write_all(&bytes).and_then(|_| target.sync_all()) {
+        drop(target);
+        let _ = fs::remove_file(&destination);
+        return Err(format!("Could not write the module: {error}"));
+    }
+    Ok(())
+}
+
 const MENU_KEY_CHOICES: &[&str] = &["Tab", "Home", "End"];
 
 fn menu_key_line(text: &str) -> Option<(usize, &str)> {
@@ -237,6 +269,17 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn import_rejects_invalid_bytes_before_creating_a_mod() {
+        let folder = fresh_dir("invalid_import");
+        let module = folder.join("gm_pro_menu.dll");
+        let destination = folder.join("mods");
+        fs::write(&module, b"invalid module").unwrap();
+        assert!(import_pro_menu(&module, &destination).is_err());
+        assert!(!destination.exists());
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

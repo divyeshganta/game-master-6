@@ -397,6 +397,23 @@ mod tests {
     }
 
     #[test]
+    fn pro_menu_import_installs_disabled_and_preserves_existing_file() {
+        let root = std::env::temp_dir().join(format!("gm_pro_import_{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("gm_pro_menu.dll");
+        let mods = root.join("mods");
+        let pe = build_synthetic_pe(&["VIPER_LINK"], &[]);
+        fs::write(&source, &pe).unwrap();
+        crate::first_party::import_pro_menu(&source, &mods).unwrap();
+        assert!(!mods.join("gm_pro_menu.dll").exists());
+        let installed = mods.join("gm_pro_menu.dll.disabled");
+        assert_eq!(fs::read(&installed).unwrap(), pe);
+        assert!(crate::first_party::import_pro_menu(&source, &mods).is_err());
+        assert_eq!(fs::read(installed).unwrap(), pe);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn clean_viper_mod_is_verified_safe() {
         let pe = build_synthetic_pe(&["VIPER_LINK", "viper_input_hook"], &[]);
         let r = scan_pe_bytes(&pe);

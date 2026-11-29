@@ -2601,6 +2601,28 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             st.market_scroll = clamp_market_scroll(st.market_scroll.saturating_add(page), count, page);
             redraw(hwnd);
         }
+        Target::ImportProMenu => {
+            if st.pending_launch.is_some() || st.session.is_some() {
+                st.set_toast("Stop the runner before importing a module.");
+                redraw(hwnd);
+                return;
+            }
+            let Some(game_dir) = st.settings.viper_game_dir() else { return };
+            let mods = crate::viper::mods_dir(game_dir);
+            if let Some(Some(source)) = run_modal(hwnd, || {
+                browse_file(hwnd, "Select Game Master Pro Menu DLL", &[("VIper module (*.dll)", "*.dll")], "")
+            }) {
+                let st = state(hwnd);
+                match crate::first_party::import_pro_menu(Path::new(&source), &mods) {
+                    Ok(()) => {
+                        st.refresh_mod_inventory();
+                        st.set_toast("Pro Menu imported. Select Enable when you are ready.");
+                    }
+                    Err(error) => st.set_toast(error),
+                }
+                redraw(hwnd);
+            }
+        }
         Target::SuiteToggle(idx) => {
             if st.pending_launch.is_some() || st.session.is_some() {
                 st.set_toast("Stop the runner before changing installed mods.");

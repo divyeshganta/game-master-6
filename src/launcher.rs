@@ -624,6 +624,13 @@ pub fn start_safe(s: &Settings, sys: &SystemInfo) -> Result<ActiveSession, Strin
     let mut safe = s.clone();
     safe.viper_mods = false;
     safe.display_mode = "1920x1080".into();
+    let stock = crate::runners::runners_dir().join("victory-nvidia").join("victory.exe");
+    if stock.is_file() {
+        safe.runner = stock.to_string_lossy().into_owned();
+        safe.runner_kind = crate::runners::RunnerKind::Victory.id().into();
+    } else if crate::runners::is_viper_aware_runner(&s.resolved_runner()) {
+        return Err("Safe Launch requires the stock runner. Install it from RUNNERS.".into());
+    }
     start_inner(&safe, sys, true)
 }
 
@@ -757,7 +764,9 @@ fn start_inner(s: &Settings, sys: &SystemInfo, safe: bool) -> Result<ActiveSessi
 
     let spawn_attempt = |rp: &Path| -> Result<Child, String> {
         let mut c = build_game_cmd(s, sys, rp, kind, &effective_exe, capture_dir.as_deref(), safe);
-        apply_launch_overrides(s, &mut c, rp, kind);
+        if !safe {
+            apply_launch_overrides(s, &mut c, rp, kind);
+        }
         if kind.is_victory_family() && crate::runners::is_viper_aware_runner(rp) {
             c.env("VICTORY_UI_VIEWPORT", if s.map_reticle_fix { "scene" } else { "output" });
         }

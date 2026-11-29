@@ -217,6 +217,7 @@ pub enum Target {
     GateShieldRescan,
     GateShieldRemoveMod(usize),
     SuiteToggle(usize),
+    ImportProMenu,
     SuitePagePrev,
     SuitePageNext,
     /// Crash auto-recovery: one-click SAFE LAUNCH on the stock runner at 1080p.
@@ -336,7 +337,9 @@ pub struct LogoSurface {
 
 impl LogoSurface {
     pub unsafe fn load(hdc_ref: HDC, path: &std::path::Path) -> Option<Self> {
-        let data = std::fs::read(path).ok()?;
+        const LOGO: &[u8] = include_bytes!("../assets/logo.bmp");
+        let custom = std::fs::read(path).ok();
+        let data = custom.as_deref().unwrap_or(LOGO);
         if data.len() < 54 || &data[0..2] != b"BM" {
             return None;
         }
@@ -1275,7 +1278,7 @@ unsafe fn draw_mods_page(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<
             let subtitle = if !game_configured {
                 "Select your game to detect this menu."
             } else if missing {
-                "Place gm_pro_menu.dll in the game's mods folder."
+                "Import a local Pro Menu DLL to add it to this game."
             } else {
                 "Vehicles, outfits, favorites and quick travel."
             };
@@ -1311,7 +1314,7 @@ unsafe fn draw_mods_page(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<
             let (lbl, bg, fg) = if blocked {
                 ("BLOCKED", COL_CORAL_BG, COL_CORAL)
             } else if missing {
-                (if game_configured { "OPEN FOLDER" } else { "SELECT GAME" }, COL_CYAN_BG, COL_CYAN)
+                (if game_configured { "IMPORT DLL" } else { "SELECT GAME" }, COL_CYAN_BG, COL_CYAN)
             } else if enabled {
                 ("DISABLE", COL_EMERALD_BG, COL_EMERALD)
             } else {
@@ -1319,7 +1322,9 @@ unsafe fn draw_mods_page(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<
             };
             draw_pill(hdc, pill, lbl, ctx.fonts.small_bold, bg, fg, fg);
             if !blocked {
-                hits.push((pill, if missing { Target::ViperOpenModsDir } else { Target::SuiteToggle(i) }));
+                hits.push((pill, if !missing { Target::SuiteToggle(i) }
+                    else if game_configured { Target::ImportProMenu }
+                    else { Target::ViperOpenModsDir }));
             }
         }
         let credit_y = l.left_col.bottom - 26;
@@ -1401,7 +1406,7 @@ unsafe fn draw_shortcuts_overlay(hdc: HDC, w: c_int, h: c_int, ctx: &RenderConte
     }
 }
 
-/// The seven PLAY-tab quick controls. Paint and hit testing both iterate
+/// The PLAY-tab quick controls. Paint and hit testing both iterate
 /// `PlayLayout::controls`, so the click rects are literally the painted rects.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlayControl {
@@ -1588,16 +1593,22 @@ unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
         crate::presets::detect_active_preset(ctx.settings, ctx.sys).label()
     );
     draw_text(hdc, &quick_title, l.strip_label, ctx.fonts.small_bold, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    let r_name = ctx.settings.resolved_runner().parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "victory".into());
+    let selected_runner = ctx.settings.resolved_runner();
+    let patched_runner = crate::runners::viper_aware_runner_path();
+    let auto_patch_runner = ctx.settings.viper_mods && ctx.settings.active_runner_kind().is_victory_family()
+        && patched_runner.is_file();
+    let effective_runner = if auto_patch_runner { &patched_runner } else { &selected_runner };
+    let r_name = effective_runner.parent().and_then(|p| p.file_name())
+        .map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "victory".into());
     let dlss_active = ctx.settings.dlss_mode.trim().to_ascii_lowercase() != "off";
     let res_lbl = if ctx.settings.display_mode.trim() == "1920x1080" { "1080p" } else { "1440p" };
     let (fps, _us) = crate::launcher::frame_pacer_env(ctx.settings.frame_pacer);
     let fps_lbl = if fps == 1000 { "FPS: UNCAPPED".to_string() } else { format!("FPS: {fps} CAP") };
-    let reticle_supported = crate::runners::is_viper_aware_runner(&ctx.settings.resolved_runner())
-        || (ctx.settings.viper_mods && ctx.settings.active_runner_kind().is_victory_family()
-            && crate::runners::viper_aware_runner_path().is_file());
+    let reticle_supported = crate::runners::is_viper_aware_runner(effective_runner);
+    let runner_ready = effective_runner.is_file();
+    let title_ready = std::path::Path::new(&ctx.settings.exe).is_file();
     let labels = [
-        format!("RUNNER · {r_name}"),
+        if runner_ready { format!("RUNNER · {r_name}") } else { "SET UP RUNNER".into() },
         ctx.settings.dlss_mode_label().to_string(),
         ctx.settings.framegen_label(),
         format!("RES: {res_lbl}"),
@@ -1623,14 +1634,33 @@ unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
             }
             PlayControl::MapReticleFix => if ctx.settings.map_reticle_fix { COL_EMERALD } else { COL_MUTED },
         };
-        draw_button(hdc, *rect, label, ctx.fonts.small_bold, ctx.hover == control.target(), accent, control.target(), hits);
+        let target = if *control == PlayControl::Runner && !runner_ready { Target::Nav(2) } else { control.target() };
+        draw_button(hdc, *rect, label, ctx.fonts.small_bold, ctx.hover == target, accent, target, hits);
     }
-    draw_text(hdc, "The patched runner supports modded 1440p, DLSS / FG and the map reticle fix.", l.hint, ctx.fonts.small, COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    let play_hint = if ctx.pending_launch {
+        "Checking game files, preparing mods and starting the runner."
+    } else if ctx.settings.viper_mods && !reticle_supported {
+        "Mods use the 1080p fallback until a compatible patched runner is installed."
+    } else if ctx.settings.viper_mods {
+        "The VIper-aware runner is selected automatically for this modded launch."
+    } else {
+        "Open Mod Studio to set up your VIper modules and menu controls."
+    };
+    draw_text(hdc, play_hint, l.hint, ctx.fonts.small, COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     // ── Primary LAUNCH CTA + compact CACHE pill ───────────────────────────────
     let play_r = l.launch;
     let play_active = ctx.session.is_some();
-    let play_bd = if ctx.hover == Target::LaunchOrStop { COL_WHITE } else if play_active { COL_CORAL } else { COL_ORANGE };
+    let play_target = if play_active {
+        Target::LaunchOrStop
+    } else if !title_ready {
+        Target::BrowseExe
+    } else if !runner_ready {
+        Target::Nav(2)
+    } else {
+        Target::LaunchOrStop
+    };
+    let play_bd = if ctx.hover == play_target { COL_WHITE } else if play_active { COL_CORAL } else { COL_ORANGE };
     rounded_rect(hdc, play_r, if play_active { COL_CORAL } else { COL_PINK }, play_bd, 14);
     let play_in = RECT::new(play_r.left + 2, play_r.top + 2, play_r.right - 2, play_r.bottom - 2);
     if play_active {
@@ -1643,24 +1673,35 @@ unsafe fn draw_home(hdc: HDC, r: RECT, ctx: &RenderContext, hits: &mut Vec<(RECT
     } else if let Some(sess) = ctx.session {
         let secs = sess.started_at.elapsed().as_secs();
         format!("■  STOP GAME ({:02}:{:02})", secs / 60, secs % 60)
+    } else if !title_ready {
+        "SELECT GAME".into()
+    } else if !runner_ready {
+        "SET UP RUNNER".into()
     } else {
         "▶  LAUNCH".into()
     };
-    let play_badge = if crate::runners::has_dlss_dlls_beside(&ctx.settings.resolved_runner()) {
-        "DLSS + FG READY"
+    let modded = ctx.settings.viper_mods && ctx.settings.active_runner_kind().is_victory_family();
+    let (console, output) = if modded {
+        if crate::runners::modded_native_1440(ctx.settings, reticle_supported) {
+            ("SERIES X".into(), "1440p")
+        } else {
+            ("SERIES S".into(), "1080p")
+        }
     } else {
-        ctx.settings.active_runner_kind().badge()
+        (ctx.settings.console_model.to_ascii_uppercase(), res_lbl)
     };
-    let play_sub = format!(
-        "{}  ·  {}  ·  {}  ·  {}",
-        play_badge,
-        ctx.settings.console_model.to_ascii_uppercase(),
-        res_lbl,
-        if ctx.settings.borderless { "BORDERLESS" } else { "WINDOWED" }
-    );
+    let play_sub = if ctx.pending_launch || ctx.session.is_some() {
+        ctx.status_text.to_string()
+    } else if !title_ready {
+        "Choose the executable for your game installation".into()
+    } else if !runner_ready {
+        "Open Runners to install or select a compatibility runner".into()
+    } else {
+        format!("{r_name}  ·  {console}  ·  {output}")
+    };
     draw_text(hdc, &play_lbl, RECT::new(play_r.left + 14, play_r.top + 10, play_r.right - 14, play_r.top + 52), ctx.fonts.title, COL_WHITE, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     draw_text(hdc, &play_sub, RECT::new(play_r.left + 14, play_r.top + 50, play_r.right - 14, play_r.bottom - 10), ctx.fonts.small_bold, rgb(255, 232, 240), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    if !ctx.pending_launch { hits.push((play_r, Target::LaunchOrStop)); }
+    if !ctx.pending_launch { hits.push((play_r, play_target)); }
 
     let prep_prog = ctx.session.as_ref().filter(|s| s.kind == crate::launcher::ProcessKind::Prepare).map(|s| s.parsed_progress.unwrap_or(2));
     let cache_ready = ctx.audit.shader_cache_ready && !needs_refresh && !ctx.cache_hash_mismatch;
