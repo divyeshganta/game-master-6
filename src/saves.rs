@@ -371,6 +371,40 @@ pub fn export_cache_zip(cache_dir: &Path) -> Result<PathBuf, String> {
     Ok(dst)
 }
 
+/// Keep only the newest `auto-premod-*.zip` archives; manual backups are never touched.
+pub fn prune_auto_premod_backups(dir: &std::path::Path, keep: usize) -> usize {
+    let Ok(rd) = fs::read_dir(dir) else { return 0 };
+    let mut files: Vec<_> = rd
+        .flatten()
+        .filter(|e| {
+            e.path().is_file()
+                && e.file_name().to_string_lossy().starts_with("auto-premod-")
+                && e.file_name().to_string_lossy().ends_with(".zip")
+        })
+        .collect();
+    files.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+    let mut removed = 0;
+    if files.len() > keep {
+        for old in &files[..files.len() - keep] {
+            if fs::remove_file(old.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Read-only snapshot of the save vault into `backups\saves\auto-premod-*.zip`.
+pub fn auto_backup_before_mods() -> Result<PathBuf, String> {
+    let src = save_data_dir().ok_or("save vault not found")?;
+    let dir = saves_backups_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("auto-premod-{}.zip", local_timestamp_filename()));
+    zip_dir_to(&src, &path)?;
+    prune_auto_premod_backups(&dir, 5);
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +414,22 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn auto_premod_pruning_preserves_manual_backups() {
+        let d = tmpdir("prune");
+        for i in 0..7 {
+            fs::write(d.join(format!("auto-premod-2026112{i}-000000.zip")), b"auto").unwrap();
+        }
+        fs::write(d.join("saves-20261128-120000.zip"), b"manual").unwrap();
+        fs::write(d.join("saves-pre-restore-1.zip"), b"manual").unwrap();
+        let removed = prune_auto_premod_backups(&d, 5);
+        assert_eq!(removed, 2);
+        assert_eq!(fs::read_dir(&d).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("auto-premod-")).count(), 5);
+        assert_eq!(fs::read(d.join("saves-20261128-120000.zip")).unwrap(), b"manual");
+        assert_eq!(fs::read(d.join("saves-pre-restore-1.zip")).unwrap(), b"manual");
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

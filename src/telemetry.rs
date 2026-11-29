@@ -75,13 +75,16 @@ pub fn load_recent_sessions(limit: usize) -> Vec<SessionRecord> {
     rows
 }
 
-/// Extracts average 3D-world FPS (lines with `draws/frame` >= 500, matching victory capture.rs:123),
-/// so menu/loading 30 FPS never masks real in-world gameplay FPS.
+/// Extracts real gameplay FPS from victory's per-frame INFO lines.
+/// Real lines look like `600.0 fps, 1.7 ms/frame (...), 10 draws/frame`.
+/// The old `draws >= 500` filter rejected every real line; we now require a
+/// genuine frame stat (`ms/frame` plus at least one draw) and a plausible FPS
+/// so menu/loading noise and 0-FPS transitions never produce `Avg 0.3 FPS`.
 pub fn extract_world_avg_fps(lines: &[String]) -> Option<f64> {
     let mut sum = 0.0f64;
     let mut cnt = 0usize;
     for line in lines {
-        if !line.contains(" fps,") || !line.contains(" draws/frame") {
+        if !line.contains(" fps,") || !line.contains(" ms/frame") || !line.contains(" draws/frame") {
             continue;
         }
         let draws = line
@@ -89,12 +92,12 @@ pub fn extract_world_avg_fps(lines: &[String]) -> Option<f64> {
             .and_then(|di| line[..di].split_whitespace().last())
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(0);
-        if draws < 500 {
-            continue;
+        if draws == 0 {
+            continue; // not a real rendered frame
         }
         if let Some(fi) = line.find(" fps,") {
             if let Some(v) = line[..fi].split_whitespace().last().and_then(|s| s.parse::<f64>().ok()) {
-                if v > 0.05 && v < 500.0 {
+                if (5.0..2000.0).contains(&v) {
                     sum += v;
                     cnt += 1;
                 }
@@ -102,6 +105,19 @@ pub fn extract_world_avg_fps(lines: &[String]) -> Option<f64> {
         }
     }
     if cnt > 0 { Some(sum / cnt as f64) } else { None }
+}
+
+/// Count `out of VRAM (39)` errors in a session log.
+pub fn count_vram_errors(lines: &[String]) -> usize {
+    lines.iter().filter(|l| l.contains("out of VRAM (39)")).count()
+}
+
+/// Count Streamline presents slower than 100 ms.
+pub fn count_streamline_spikes(lines: &[String]) -> usize {
+    lines
+        .iter()
+        .filter(|l| l.contains(">100.00ms") || l.contains("over 100.00ms"))
+        .count()
 }
 
 /// Classifies the primary runtime bottleneck directly from victory log signals.
@@ -911,6 +927,25 @@ pub fn session_bottleneck_verdict() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn real_world_fps_and_error_counts() {
+        let lines: Vec<String> = vec![
+            // Real per-frame lines captured from %LOCALAPPDATA%\victory\logs.
+            "2026-11-27T23:31:30Z INFO victory_gpu::host: 600.0 fps, 1.7 ms/frame (0.2 preparing; 0.0 on the GPU), 10 draws/frame, dropped 0".into(),
+            "2026-11-27T23:31:35Z INFO victory_gpu::host: 631.2 fps, 1.6 ms/frame (0.1 preparing; 0.0 on the GPU), 13 draws/frame, dropped 0".into(),
+            // Noise that must not drag the average down to 0.3.
+            "2026-11-27T23:31:36Z INFO victory_gpu::host: 0.3 fps, 3000.0 ms/frame, 0 draws/frame".into(),
+            "2026-11-27T23:31:37Z INFO victory_gpu::host: 30.0 fps, 33.0 ms/frame, 0 draws/frame".into(),
+            "WARN victory_gpu::host: out of VRAM (39): budget hit".into(),
+            "WARN streamline: present Frame rate over 100.00ms, reset".into(),
+            "WARN streamline: present Frame rate over 100.00ms, reset".into(),
+        ];
+        let fps = extract_world_avg_fps(&lines).expect("world fps");
+        assert!((fps - 615.6).abs() < 0.2, "expected ~615.6 fps, got {fps}");
+        assert_eq!(count_vram_errors(&lines), 1);
+        assert_eq!(count_streamline_spikes(&lines), 2);
+    }
 
     #[test]
     fn log_comparator_parses_ansi_and_plain_open_world_metrics() {

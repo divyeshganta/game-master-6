@@ -388,7 +388,7 @@ unsafe fn show_msg(hwnd: HWND, body: &str, title: &str, flags: UINT) -> c_int {
     MessageBoxW(hwnd, b.as_ptr(), t.as_ptr(), flags)
 }
 
-/// v1.9.0 fresh-PC guard used by both LAUNCH and PREPARE CACHE.
+/// v1.9.1 fresh-PC guard used by both LAUNCH and PREPARE CACHE.
 /// Auto-selects an installed runner when the active binary is missing; otherwise redirects
 /// to the RUNNERS tab with a clear status prompt (never spawns a missing exe).
 unsafe fn ensure_runner_or_redirect(st: &mut AppState, hwnd: HWND) -> bool {
@@ -440,6 +440,16 @@ unsafe fn handle_launch_or_stop(hwnd: HWND) {
     if st.settings.auto_backup_saves {
         let _ = saves::backup_saves();
         st.backup_count = saves::count_backups();
+    }
+    // Modded launch: snapshot the save vault on a background worker (never the UI thread).
+    if st.settings.viper_mods && st.settings.auto_backup_before_mods {
+        std::thread::Builder::new()
+            .name("gm-premod-backup".into())
+            .spawn(|| match crate::saves::auto_backup_before_mods() {
+                Ok(p) => crate::viper::log_launch_failure(&format!("auto-premod backup: {}", p.display())),
+                Err(e) => crate::viper::log_launch_failure(&format!("auto-premod backup failed: {e}")),
+            })
+            .ok();
     }
     // AUTO (THIS PC): resolve NVIDIA generation + VRAM tiering before launch.
     if st.settings.active_preset.eq_ignore_ascii_case("auto") || st.settings.active_preset.is_empty() {
@@ -517,7 +527,7 @@ unsafe fn handle_prepare(hwnd: HWND) {
 
     match launcher::prepare(&st.settings, st.sys.recommended_jobs()) {
         Ok(sess) => {
-            // v1.9.0: a successful cache preparation invalidates any stale crash card.
+            // v1.9.1: a successful cache preparation invalidates any stale crash card.
             st.last_crash = None;
             st.settings.last_prepared_runner_sig = st.settings.runner_signature();
             let _ = st.settings.save();
@@ -2257,6 +2267,29 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
             st.save_settings(&format!("Driving shortcuts: {}", if st.settings.drive_boost_combo { "on" } else { "off" }));
             redraw(hwnd);
         }
+        Target::EditBindings => {
+            let base = std::env::var_os("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(crate::config::Settings::app_dir);
+            let path = base.join("victory").join("bindings.ini");
+            if !path.is_file() {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let template = "# VIper mouse & keyboard bindings (F1: MOUSE AND KEYBOARD)\n# KEY = ACTION\nA = Jump\nSprint = LeftShift\nSensitivity = 0.150\n";
+                let _ = std::fs::write(&path, template);
+            }
+            match std::process::Command::new("notepad").arg(&path).spawn() {
+                Ok(_) => st.set_toast("Opened bindings.ini"),
+                Err(e) => st.set_toast(format!("Could not open bindings.ini: {e}")),
+            }
+            redraw(hwnd);
+        }
+        Target::ToggleAutoBackupMods => {
+            st.settings.auto_backup_before_mods = !st.settings.auto_backup_before_mods;
+            st.save_settings(&format!("Auto-backup before mods: {}", if st.settings.auto_backup_before_mods { "on" } else { "off" }));
+            redraw(hwnd);
+        }
         Target::QuickComboToggle => {
             st.settings.quick_preset_combo = !st.settings.quick_preset_combo;
             st.save_settings(&format!("Quick presets: {}", if st.settings.quick_preset_combo { "on" } else { "off" }));
@@ -2463,7 +2496,7 @@ unsafe fn on_timer(hwnd: HWND) {
                 st.gpu_rx = None;
                 if st.is_first_run || st.settings.active_preset.eq_ignore_ascii_case("auto") {
                     st.is_first_run = false;
-                    // v1.9.0: startup AUTO must resolve the hardware tier, not downgrade to BALANCED.
+                    // v1.9.1: startup AUTO must resolve the hardware tier, not downgrade to BALANCED.
                     let _ = crate::presets::apply_adaptive_preset(
                         &mut st.settings,
                         crate::presets::PresetKind::Auto,
@@ -3279,7 +3312,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
 
 pub fn run() {
     std::panic::set_hook(Box::new(|info| {
-        let text = format!("GameMaster6 v1.9.0 error:\n\n{info}");
+        let text = format!("GameMaster6 v1.9.1 error:\n\n{info}");
         let dir = Settings::app_dir().join("logs");
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("crash.txt"), &text);
@@ -3312,7 +3345,7 @@ pub fn run() {
         }
 
         let class = wide("GameMasterViceV2Class");
-        let title = wide("GameMaster6 v1.9.0");
+        let title = wide("GameMaster6 v1.9.1");
         let hinst = GetModuleHandleW(std::ptr::null());
         let wc = WNDCLASSEXW {
             cb_size: std::mem::size_of::<WNDCLASSEXW>() as UINT,

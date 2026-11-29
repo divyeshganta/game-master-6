@@ -32,6 +32,7 @@ pub struct Settings {
     pub frame_pacer: u32, // 0 = uncapped, 24 / 30 / 36 FPS cap for smooth 2x FG presentation
     pub memory_stack: bool, // emit verified VICTORY_SLOT_EVICT / ALLOCATOR_TRIM / BUDGET_PACK flags
     pub mfg_unlocker: bool, // opt-in DLSS MFG on RTX 20/30 (third-party unlocker)
+    pub auto_backup_before_mods: bool, // zip saves before a modded launch
     pub pad_bridge: bool,        // read-only XInput -> keyboard mod bridge
     pub menu_combo: bool,        // pad menu combo enabled
     pub pad_menu_combo: u8,      // 0 = View + R3, 1 = LB + L3, 2 = keyboard only
@@ -140,6 +141,7 @@ impl Default for Settings {
             frame_pacer: 0,
             memory_stack: true,
             mfg_unlocker: false,
+            auto_backup_before_mods: true,
             pad_bridge: false,
             menu_combo: false,
             pad_menu_combo: 0,
@@ -287,6 +289,7 @@ impl Settings {
                     "frame_pacer" => s.frame_pacer = v.parse::<u32>().unwrap_or(0),
                     "memory_stack" => s.memory_stack = parse_bool(v),
                     "mfg_unlocker" => s.mfg_unlocker = parse_bool(v),
+                    "auto_backup_before_mods" => s.auto_backup_before_mods = parse_bool(v),
                     "pad_bridge" => s.pad_bridge = parse_bool(v),
                     "menu_combo" => s.menu_combo = parse_bool(v),
                     "pad_menu_combo" => s.pad_menu_combo = v.parse::<u8>().unwrap_or(0).min(2),
@@ -476,7 +479,8 @@ impl Settings {
              drive_boost_combo={}\n\
              quick_preset_combo={}\n\
              memory_stack={}\n\
-             mfg_unlocker={}\n",
+             mfg_unlocker={}\n\
+             auto_backup_before_mods={}\n",
             self.exe.trim(),
             self.game_dir.trim(),
             self.runner.trim(),
@@ -573,6 +577,7 @@ impl Settings {
             bstr(self.quick_preset_combo),
             bstr(self.memory_stack),
             bstr(self.mfg_unlocker),
+            bstr(self.auto_backup_before_mods),
         );
         for (id, val) in &self.runner_env_overrides {
             if !id.trim().is_empty() && !val.trim().is_empty() {
