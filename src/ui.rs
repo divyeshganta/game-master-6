@@ -331,7 +331,7 @@ impl AppState {
         self.census_rx = Some(rx);
     }
 
-    fn sync_telemetry_and_census(&mut self, trigger_census: bool) {
+    fn sync_telemetry(&mut self) {
         telemetry::sync_sessions_from_logs();
         self.recent_sessions = telemetry::load_recent_sessions(8);
         let installed: Vec<String> = self
@@ -350,9 +350,6 @@ impl AppState {
         self.playtime_label = format!("PLAYTIME {} ({} RUNS)", telemetry::format_playtime(p_secs), p_cnt);
         if self.fps_history.is_empty() && !self.log_lines.is_empty() {
             self.fps_history = telemetry::parse_fps_series(&self.log_lines);
-        }
-        if trigger_census && self.audit.shader_cache_ready && self.shader_census.total == 0 {
-            self.start_shader_census_bg();
         }
     }
 
@@ -686,7 +683,7 @@ unsafe fn handle_click(hwnd: HWND, target: Target) {
                 st.log_comparison = telemetry::compare_last_two_logs();
             }
             if idx == 5 {
-                st.sync_telemetry_and_census(true);
+                st.sync_telemetry();
             }
             redraw(hwnd);
         }
@@ -3026,9 +3023,6 @@ unsafe fn on_timer(hwnd: HWND) {
                 }
                 let (p_secs, p_cnt) = telemetry::total_playtime_summary();
                 st.playtime_label = format!("PLAYTIME {} ({} RUNS)", telemetry::format_playtime(p_secs), p_cnt);
-                if st.audit.shader_cache_ready {
-                    st.start_shader_census_bg();
-                }
                 if fin.kind == ProcessKind::Game
                     && launcher::is_early_crash(fin.exit_code, fin.elapsed_secs, fin.log_bytes, fin.saw_frames)
                 {
@@ -3264,7 +3258,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 ),
             ).is_some();
             st.slow_shaders = extract_slow_shaders(&st.log_lines, 6);
-            st.sync_telemetry_and_census(true);
+            st.sync_telemetry();
             st.start_tip_probe();
             if !st.settings.offline_mode {
                 st.start_portwatch_sync();
